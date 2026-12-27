@@ -1,0 +1,8 @@
+/orc
+/bin/
+/dist/
+node_modules/
+web/dist/*
+!web/dist/.gitkeep
+*.tsbuildinfo
+.DS_Store

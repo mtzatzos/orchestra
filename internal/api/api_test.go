@@ -1,0 +1,164 @@
+package api
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/mtzatzos/orchestra/internal/domain"
+	"github.com/mtzatzos/orchestra/internal/store"
+)
+
+type fakeControl struct {
+	wakes int
+	reply domain.Reply
+}
+
+func (f *fakeControl) Reply(_ context.Context, _ int64, r domain.Reply) error {
+	f.reply = r
+	return nil
+}
+func (f *fakeControl) Cancel(context.Context, int64) error {
+	return domain.Errorf(domain.Conflict, "no")
+}
+func (f *fakeControl) Retry(context.Context, int64) error { return nil }
+func (f *fakeControl) Wake()                              { f.wakes++ }
+func (f *fakeControl) Status() domain.Status {
+	return domain.Status{Modes: []string{"manual", "plan"}, PermissionMode: "manual"}
+}
+func (f *fakeControl) Capture(context.Context, domain.BlockRef, string) (string, error) {
+	return "screen", nil
+}
+
+func newServer(t *testing.T) (*httptest.Server, *fakeControl) {
+	t.Helper()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := &fakeControl{}
+	srv := httptest.NewServer(New(s, control, "/.orchestra/", fstest.MapFS{"index.html": {Data: []byte("<html>ui")}}).Handler(control))
+	t.Cleanup(func() { srv.Close(); s.Close() })
+	return srv, control
+}
+
+func call(t *testing.T, srv *httptest.Server, method, path, body string, headers ...string) (int, string) {
+	t.Helper()
+	r, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	for i := 0; i+1 < len(headers); i += 2 {
+		r.Header.Set(headers[i], headers[i+1])
+		if headers[i] == "Host" {
+			r.Host = headers[i+1]
+		}
+	}
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	out, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(out)
+}
+
+func repo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("%s", out)
+		}
+	}
+	return dir
+}
+
+func TestRoutes(t *testing.T) {
+	srv, control := newServer(t)
+	dir := repo(t)
+	const item = `{"project":"p","title":"t","prompt":"do","source":"ui"`
+	steps := []struct {
+		method, path, body string
+		code               int
+		contains           string
+	}{
+		{"GET", "/api/items", "", 200, "[]"},
+		{"POST", "/api/projects", `{"name":"p","repo_path":"relative"}`, 400, "absolute"},
+		{"POST", "/api/projects", `{"name":"p","repo_path":"` + dir + `","base_branch":"nope"}`, 400, "nope"},
+		{"POST", "/api/projects", `{"name":"p","repo_path":"` + dir + `"}`, 200, `"base_branch":"main"`},
+		{"POST", "/api/projects", `{"name":"p","repo_path":"` + dir + `"}`, 409, "exists already"},
+		{"POST", "/api/items", item + `,"permission_mode":"nope"}`, 400, "permission mode"},
+		{"POST", "/api/items", item + `,"typo":1}`, 400, "typo"},
+		{"POST", "/api/items", item + `}`, 200, `"permission_mode":"manual"`},
+		{"GET", "/api/items?state=queued&project=p", "", 200, `"title":"t"`},
+		{"GET", "/api/items?state=nope", "", 400, "unknown state"},
+		{"GET", "/api/items/1", "", 200, `"runs":[]`},
+		{"GET", "/api/items/1/events", "", 200, `"created"`},
+		{"GET", "/api/items/1/terminal", "", 404, "no terminal"},
+		{"GET", "/api/items/99", "", 404, `"code":"not_found"`},
+		{"GET", "/api/items/x", "", 400, "not an ID"},
+		{"POST", "/api/items/1/reply", `{"keys":["1"]}`, 200, "ok"},
+		{"POST", "/api/items/1/cancel", "", 409, `"code":"conflict"`},
+		{"DELETE", "/api/projects/1", "", 409, "queued or active"},
+		{"GET", "/api/nope", "", 404, "does not exist"},
+		{"GET", "/", "", 200, "<html>ui"},
+	}
+	for _, s := range steps {
+		if code, out := call(t, srv, s.method, s.path, s.body); code != s.code || !strings.Contains(out, s.contains) {
+			t.Errorf("%s %s %s: %d %s", s.method, s.path, s.body, code, out)
+		}
+	}
+	if control.wakes != 1 || len(control.reply.Keys) != 1 {
+		t.Errorf("control %+v", control)
+	}
+}
+
+func TestOnlyLocalRequests(t *testing.T) {
+	srv, _ := newServer(t)
+	for _, headers := range [][]string{
+		{"Host", "evil.example"},
+		{"Origin", "https://evil.example"},
+		{"Sec-Fetch-Site", "cross-site"},
+	} {
+		if code, _ := call(t, srv, "POST", "/api/items/1/retry", "", headers...); code != 403 {
+			t.Errorf("%v: %d", headers, code)
+		}
+	}
+	if code, _ := call(t, srv, "POST", "/api/items/1/reply", `{"text":"x"}`, "Content-Type", "text/plain"); code != 400 {
+		t.Errorf("text/plain: %d", code)
+	}
+	if code, _ := call(t, srv, "POST", "/api/items/1/retry", "", "Origin", srv.URL); code != 200 {
+		t.Errorf("same origin: %d", code)
+	}
+}
+
+func TestStream(t *testing.T) {
+	srv, _ := newServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/stream", nil)
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	lines := bufio.NewScanner(res.Body)
+	lines.Scan() // the client is connected
+	call(t, srv, "POST", "/api/projects", `{"name":"p","repo_path":"`+repo(t)+`"}`)
+	call(t, srv, "POST", "/api/items", `{"project":"p","title":"t","prompt":"do","source":"ui"}`)
+	var got []string
+	for len(got) < 2 && lines.Scan() {
+		if name, ok := strings.CutPrefix(lines.Text(), "event: "); ok {
+			got = append(got, name)
+		}
+	}
+	if strings.Join(got, " ") != "item.created event.appended" {
+		t.Errorf("events %v", got)
+	}
+}
