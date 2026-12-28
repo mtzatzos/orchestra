@@ -1,15 +1,16 @@
 import { useMutation } from "@tanstack/react-query";
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { api, type Run, type TimelineEvent, useEvents, useItem, useTerminal } from "./api";
-import { kindLabel } from "./ui";
+import { kindLabel, stateLabel, stepOf } from "./ui";
 
 export function ItemPanel({ id, onClose }: { id: number; onClose: () => void }) {
   const { data: item, error } = useItem(id);
-  const action = useMutation({ mutationFn: (name: "cancel" | "retry") => api[name](id) });
+  const [model, setModel] = useState("");
+  const action = useMutation({ mutationFn: (name: "cancel" | "retry") => (name === "retry" ? api.retry(id, model.trim()) : api.cancel(id)) });
   if (error) return <aside className="panel error">{error.message}</aside>;
   if (!item) return <aside className="panel" />;
   const run = item.run;
-  const canCancel = ["queued", "running", "needs_input"].includes(item.state);
+  const canCancel = !["done", "failed", "cancelled"].includes(item.state);
   const canRetry = item.state === "failed" || item.state === "cancelled";
   const active = item.state === "running" || item.state === "needs_input";
 
@@ -17,10 +18,13 @@ export function ItemPanel({ id, onClose }: { id: number; onClose: () => void }) 
     <aside className="panel" aria-label={item.title}>
       <div className="panel-head">
         <div>
-          <span className={`badge ${item.state}`}>{item.state.replace("_", " ")}</span>
+          <span className={`badge ${item.state}`}>{stateLabel[item.state]}</span>
           <h2>{item.title}</h2>
           <p className="meta">
-            #{item.id} · {item.project} · {item.permission_mode}
+            #{item.id} · {item.project} · {item.permission_mode} · {item.model || "default model"}
+          </p>
+          <p className="meta">
+            <a href={`#/tasks/${item.task_id}`}>Task {item.task_id}</a> {stepOf(item)}
           </p>
         </div>
         <div className="actions">
@@ -29,6 +33,7 @@ export function ItemPanel({ id, onClose }: { id: number; onClose: () => void }) 
               Cancel
             </button>
           )}
+          {canRetry && <input aria-label="Model for the retry" placeholder={item.model || "Same model"} size={12} value={model} onChange={(e) => setModel(e.target.value)} />}
           {canRetry && (
             <button className="primary" disabled={action.isPending} onClick={() => action.mutate("retry")}>
               Retry
@@ -42,6 +47,12 @@ export function ItemPanel({ id, onClose }: { id: number; onClose: () => void }) 
       {action.error && <p className="error">{action.error.message}</p>}
       {run?.result && item.state === "done" && <p className="summary">{run.result.summary}</p>}
       {run?.error && item.state === "failed" && <p className="summary bad">{run.error}</p>}
+      {item.state === "awaiting_approval" && (
+        <a className="button primary" href={`#/review/${id}`}>
+          Review round {run?.round}
+        </a>
+      )}
+      {run && run.commits !== null && item.state !== "awaiting_approval" && <a href={`#/review/${id}`}>Show the changes</a>}
       {run && item.state === "needs_input" && <ReplyForm id={id} run={run} />}
       {run?.block && <Terminal id={id} active={active} />}
       {item.runs.length > 0 && <Runs runs={item.runs} />}
@@ -136,7 +147,7 @@ function Runs({ runs }: { runs: Run[] }) {
         <dl key={r.id} className="run">
           <dt>Run {r.attempt}</dt>
           <dd>
-            {r.state.replace("_", " ")}
+            {r.state.replace("_", " ")} · round {r.round}
             {r.commits !== null && ` · ${r.commits} ${r.commits === 1 ? "commit" : "commits"}`}
           </dd>
           <dt>Branch</dt>
@@ -162,6 +173,10 @@ function describe({ payload }: TimelineEvent): string {
 
 function Timeline({ id }: { id: number }) {
   const { data: events } = useEvents(id);
+  return <EventList events={events} />;
+}
+
+export function EventList({ events, label }: { events?: TimelineEvent[]; label?: (e: TimelineEvent) => string }) {
   return (
     <section>
       <h3>Timeline</h3>
@@ -170,7 +185,8 @@ function Timeline({ id }: { id: number }) {
           <li key={e.id}>
             <time dateTime={e.created_at}>{new Date(e.created_at).toLocaleTimeString()}</time>
             <span>
-              <strong>{e.type.replace("_", " ")}</strong> {describe(e)}
+              {label && <span className="meta">{label(e)} </span>}
+              <strong>{e.type.replaceAll("_", " ")}</strong> {describe(e)}
             </span>
           </li>
         ))}

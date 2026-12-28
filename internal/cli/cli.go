@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,7 +54,8 @@ func New() *cobra.Command {
 	root.AddCommand(
 		serveCommand(&cfg), projectCommand(&c), addCommand(&c), listCommand(&c), showCommand(&c), logsCommand(&c), replyCommand(&c),
 		actionCommand(&c, "cancel", "Stop the agent of a work item, or remove the item from the queue"),
-		actionCommand(&c, "retry", "Queue a failed or cancelled work item again"),
+		retryCommand(&c), taskCommand(&c), workflowCommand(&c), artifactsCommand(&c),
+		actionCommand(&c, "approve", "Approve the round of a work item that waits for approval"), requestChangesCommand(&c),
 		&cobra.Command{Use: "doctor", Short: "Check the programs that orc needs", Args: cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, _ []string) error {
 				return app.Doctor(cmd.Context(), cfg, cmd.OutOrStdout())
@@ -174,6 +176,7 @@ func addCommand(c *client) *cobra.Command {
 	f.StringVar(&file, "file", "", "file that contains the prompt")
 	f.IntVar(&in.Priority, "priority", 0, "items with a high priority start first")
 	f.StringVar(&in.PermissionMode, "permission-mode", "", "permission mode of Claude Code (default: from the server)")
+	f.StringVar(&in.Model, "model", "", "model of Claude Code (default: from the server)")
 	f.BoolVar(&asJSON, "json", false, "print the item as JSON")
 	cmd.MarkFlagsMutuallyExclusive("prompt", "file")
 	return cmd
@@ -235,12 +238,12 @@ func listCommand(c *client) *cobra.Command {
 			if asJSON {
 				return printJSON(cmd.OutOrStdout(), items)
 			}
-			return table(cmd.OutOrStdout(), "ID\tSTATE\tPROJECT\tAGE\tTITLE", items, func(i domain.Item) []any {
+			return table(cmd.OutOrStdout(), "ID\tSTATE\tPROJECT\tTASK\tSTEP\tAGE\tTITLE", items, func(i domain.Item) []any {
 				state := string(i.State)
 				if i.Run != nil && i.Run.InputKind != "" {
 					state += " (" + string(i.Run.InputKind) + ")"
 				}
-				return []any{i.ID, state, i.Project, time.Since(i.CreatedAt).Round(time.Second), i.Title}
+				return []any{i.ID, state, i.Project, i.TaskID, i.StepID, time.Since(i.CreatedAt).Round(time.Second), i.Title}
 			})
 		}}
 	cmd.Flags().StringVar(&state, "state", "", "only items in this state")
@@ -268,10 +271,10 @@ func showCommand(c *client) *cobra.Command {
 			if asJSON {
 				return printJSON(w, out)
 			}
-			fmt.Fprintf(w, "%d  %s\nState: %s   Project: %s   Priority: %d   Permission mode: %s\n\n%s\n",
-				out.ID, out.Title, out.State, out.Project, out.Priority, out.PermissionMode, strings.TrimSpace(out.Prompt))
+			fmt.Fprintf(w, "%d  %s\nState: %s   Project: %s   Task: %d   Step: %s   Priority: %d   Permission mode: %s   Model: %s\n\n%s\n",
+				out.ID, out.Title, out.State, out.Project, out.TaskID, out.StepID, out.Priority, out.PermissionMode, cmp.Or(out.Model, "default"), strings.TrimSpace(out.Prompt))
 			for _, r := range out.Runs {
-				fmt.Fprintf(w, "\nRun %d: %s\n", r.Attempt, r.State)
+				fmt.Fprintf(w, "\nRun %d: %s, round %d\n", r.Attempt, r.State, r.Round)
 				for _, line := range [][2]string{{"Waits for", strings.TrimSpace(string(r.InputKind) + "  " + r.InputDetail)}, {"Summary", summary(r)},
 					{"Error", r.Error}, {"Branch", r.Branch}, {"Commits", commits(r)}, {"Worktree", r.Worktree}} {
 					if line[1] != "" {
@@ -336,7 +339,7 @@ func logsCommand(c *client) *cobra.Command {
 				if err := c.call(cmd.Context(), "GET", path, nil, &item); err != nil {
 					return err
 				}
-				if item.Run == nil || !item.Run.State.Active() {
+				if item.Run == nil || item.Run.State.Ended() {
 					return nil
 				}
 				select {

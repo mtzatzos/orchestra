@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -28,14 +29,16 @@ const timeFormat = "2006-01-02T15:04:05.000000Z"
 
 // Change tells a listener what a committed transaction changed.
 type Change struct {
+	TaskID  int64
 	ItemID  int64
-	Created bool // the item is new
-	Event   domain.Event
+	Created bool          // the item is new
+	Event   *domain.Event // nil if there is no timeline event
 }
 
 // Store is the SQLite database.
 type Store struct {
 	db       *sql.DB
+	path     string
 	onChange func(Change)
 }
 
@@ -53,7 +56,7 @@ func Open(path string) (*Store, error) {
 	}
 	// One connection makes all access serial. The volume of data is small.
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, onChange: func(Change) {}}
+	s := &Store{db: db, path: path, onChange: func(Change) {}}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("open database %s: %w", path, err)
@@ -64,8 +67,8 @@ func Open(path string) (*Store, error) {
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// OnChange sets the listener that is called after each commit that adds a
-// timeline event. Call it before other goroutines use the store.
+// OnChange sets the listener that is called after each commit that changes
+// a work item or adds a timeline event. Call it before other goroutines use the store.
 func (s *Store) OnChange(f func(Change)) { s.onChange = f }
 
 func (s *Store) migrate() error {
@@ -80,6 +83,16 @@ func (s *Store) migrate() error {
 	if version > len(files) {
 		return fmt.Errorf("the database has version %d, but this orc knows only version %d; use a newer orc", version, len(files))
 	}
+	if version == len(files) {
+		return nil
+	}
+	if err := s.backup(version); err != nil {
+		return fmt.Errorf("cannot make a backup before the migration: %w", err)
+	}
+	// A migration can replace a table that others refer to.
+	if _, err := s.db.Exec("PRAGMA foreign_keys = OFF"); err != nil {
+		return err
+	}
 	for i := version; i < len(files); i++ {
 		text, err := migrations.ReadFile(files[i])
 		if err != nil {
@@ -92,6 +105,9 @@ func (s *Store) migrate() error {
 		if _, err = tx.Exec(string(text)); err == nil {
 			_, err = tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1))
 		}
+		if err == nil {
+			err = checkForeignKeys(tx)
+		}
 		if err != nil {
 			tx.Rollback()
 			return fmt.Errorf("migration %s: %w", files[i], err)
@@ -100,7 +116,33 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	return nil
+	_, err = s.db.Exec("PRAGMA foreign_keys = ON")
+	return err
+}
+
+// backup copies a database file with data to "<file>.v<version>.bak".
+func (s *Store) backup(version int) error {
+	if version == 0 || s.path == ":memory:" {
+		return nil
+	}
+	target := fmt.Sprintf("%s.v%d.bak", s.path, version)
+	if _, err := os.Stat(target); err == nil {
+		return nil // an earlier migration failed after the backup
+	}
+	_, err := s.db.Exec("VACUUM INTO ?", target)
+	return err
+}
+
+func checkForeignKeys(tx *sql.Tx) error {
+	rows, err := tx.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return errors.New("the data has a reference to a row that does not exist")
+	}
+	return rows.Err()
 }
 
 // tx is one write transaction. It collects the changes to announce.
@@ -147,14 +189,23 @@ func (t *tx) event(itemID int64, runID *int64, typ string, payload map[string]an
 	if err != nil {
 		return err
 	}
-	t.changes = append(t.changes, Change{ItemID: itemID, Created: typ == "created",
-		Event: domain.Event{ID: id, ItemID: itemID, RunID: runID, Type: typ, Payload: payload, CreatedAt: t.now}})
-	return nil
+	return t.changed(itemID, typ == "created", &domain.Event{ID: id, ItemID: itemID, RunID: runID, Type: typ, Payload: payload, CreatedAt: t.now})
 }
 
+// changed announces an item after the commit.
+func (t *tx) changed(itemID int64, created bool, e *domain.Event) error {
+	c := Change{ItemID: itemID, Created: created, Event: e}
+	err := t.QueryRowContext(t.ctx, `SELECT task_id FROM work_items WHERE id = ?`, itemID).Scan(&c.TaskID)
+	t.changes = append(t.changes, c)
+	return err
+}
+
+// moveItem changes the state of an item, and then of the other items and the
+// task that depend on it.
 func (t *tx) moveItem(id int64, to domain.ItemState) error {
 	var from domain.ItemState
-	err := t.QueryRowContext(t.ctx, `SELECT state FROM work_items WHERE id = ?`, id).Scan(&from)
+	var task int64
+	err := t.QueryRowContext(t.ctx, `SELECT state, task_id FROM work_items WHERE id = ?`, id).Scan(&from, &task)
 	if errors.Is(err, sql.ErrNoRows) {
 		return itemNotFound(id)
 	}
@@ -164,8 +215,10 @@ func (t *tx) moveItem(id int64, to domain.ItemState) error {
 	if err := domain.CheckItemMove(from, to); err != nil {
 		return err
 	}
-	_, err = t.ExecContext(t.ctx, `UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?`, to, stamp(t.now), id)
-	return err
+	if _, err := t.ExecContext(t.ctx, `UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?`, to, stamp(t.now), id); err != nil {
+		return err
+	}
+	return t.settle(task)
 }
 
 // --- projects ---
@@ -210,11 +263,11 @@ func (s *Store) Project(ctx context.Context, id int64) (domain.Project, error) {
 func (s *Store) RemoveProject(ctx context.Context, id int64) error {
 	return s.write(ctx, func(t *tx) error {
 		var busy int
-		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_items WHERE project_id = ? AND state IN ('queued','running','needs_input')`, id).Scan(&busy); err != nil {
+		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_items WHERE project_id = ? AND state NOT IN ('done','failed','cancelled')`, id).Scan(&busy); err != nil {
 			return err
 		}
 		if busy > 0 {
-			return domain.Errorf(domain.Conflict, "the project has %d queued or active work items", busy)
+			return domain.Errorf(domain.Conflict, "the project has %d queued or active work items (cancel their tasks first)", busy)
 		}
 		res, err := t.ExecContext(ctx, `UPDATE projects SET removed_at = ? WHERE id = ? AND removed_at IS NULL`, stamp(t.now), id)
 		if err != nil {
@@ -234,70 +287,37 @@ func scanProject(r scanner) (p domain.Project, err error) {
 
 // --- work items ---
 
-// NewItem is the input of CreateItem.
-type NewItem struct {
-	Project        string `json:"project"`
-	Title          string `json:"title"`
-	Prompt         string `json:"prompt"`
-	Priority       int    `json:"priority"`
-	PermissionMode string `json:"permission_mode"`
-	Source         string `json:"source"`
-}
-
-// CreateItem adds a queued work item.
-func (s *Store) CreateItem(ctx context.Context, n NewItem) (domain.Item, error) {
-	n.Title = strings.TrimSpace(n.Title)
-	switch {
-	case n.Title == "":
-		return domain.Item{}, domain.Errorf(domain.Invalid, "the title is empty")
-	case strings.TrimSpace(n.Prompt) == "":
-		return domain.Item{}, domain.Errorf(domain.Invalid, "the prompt is empty")
-	case n.Source != "ui" && n.Source != "cli":
-		return domain.Item{}, domain.Errorf(domain.Invalid, `the source must be "ui" or "cli"`)
-	}
-	var id int64
-	err := s.write(ctx, func(t *tx) error {
-		var projectID int64
-		err := t.QueryRowContext(ctx, `SELECT id FROM projects WHERE name = ? AND removed_at IS NULL`, n.Project).Scan(&projectID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.Errorf(domain.Invalid, "project %q is not registered", n.Project)
-		}
-		if err != nil {
-			return err
-		}
-		res, err := t.ExecContext(ctx, `INSERT INTO work_items
-			(project_id, title, prompt, state, priority, permission_mode, source, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-			projectID, n.Title, n.Prompt, domain.ItemQueued, n.Priority, n.PermissionMode, n.Source, stamp(t.now), stamp(t.now))
-		if err != nil {
-			return err
-		}
-		if id, err = res.LastInsertId(); err != nil {
-			return err
-		}
-		return t.event(id, nil, "created", map[string]any{"source": n.Source})
-	})
-	if err != nil {
-		return domain.Item{}, err
-	}
-	return s.Item(ctx, id)
-}
-
-const runColumns = `r.id, r.work_item_id, r.attempt, r.state, r.rex_session_id, r.rex_window_id, r.rex_block_id, r.rex_label,
-	r.worktree_path, r.branch, r.needs_input_kind, r.needs_input_detail, r.result_json, r.commits, r.error,
+const runColumns = `r.id, r.work_item_id, r.attempt, r.round, r.model, r.state, r.rex_session_id, r.rex_window_id, r.rex_block_id, r.rex_label,
+	r.worktree_path, r.branch, r.base_commit, r.base_tree, r.head_commit, r.needs_input_kind, r.needs_input_detail, r.result_json, r.commits, r.error,
 	r.started_at, r.turn_started_at, r.last_activity_at, r.finished_at`
 
-const itemQuery = `SELECT i.id, i.project_id, p.name, i.title, i.prompt, i.state, i.priority, i.permission_mode, i.source,
-	i.created_at, i.updated_at FROM work_items i JOIN projects p ON p.id = i.project_id`
+const itemQuery = `SELECT i.id, i.task_id, t.title, i.step_id, i.kind, i.position, i.model, i.gate, i.criteria, i.project_id, p.name, i.title, i.prompt, i.state, i.priority, i.permission_mode, i.source,
+	i.created_at, i.updated_at FROM work_items i JOIN tasks t ON t.id = i.task_id JOIN projects p ON p.id = i.project_id`
 
-// Items lists work items, newest first. Empty filters match all items.
+// Items lists the work items of the user, newest first. Empty filters match all
+// items. The items of the conductor are not included, nor the splits that ended.
 func (s *Store) Items(ctx context.Context, state domain.ItemState, project string) ([]domain.Item, error) {
-	items, err := queryAll(ctx, s.db, scanItem, itemQuery+` WHERE (? = '' OR i.state = ?) AND (? = '' OR p.name = ?) ORDER BY i.id DESC`,
-		state, state, project, project)
+	return s.items(ctx, `(? = '' OR i.state = ?) AND (? = '' OR p.name = ?) AND i.kind <> 'conductor' AND NOT (i.kind = 'expand' AND i.state = 'done')
+		ORDER BY i.id DESC`, state, state, project, project)
+}
+
+// items reads the items that match a condition, with their latest run.
+func (s *Store) items(ctx context.Context, where string, args ...any) ([]domain.Item, error) {
+	items, err := queryAll(ctx, s.db, scanItem, itemQuery+` WHERE `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, len(items))
+	for i := range items {
+		ids[i] = items[i].ID
+	}
+	list, err := json.Marshal(ids)
 	if err != nil {
 		return nil, err
 	}
 	runs, err := queryAll(ctx, s.db, scanRun, `SELECT `+runColumns+` FROM runs r
-		WHERE r.attempt = (SELECT max(attempt) FROM runs WHERE work_item_id = r.work_item_id)`)
+		WHERE r.work_item_id IN (SELECT value FROM json_each(?))
+		AND r.attempt = (SELECT max(attempt) FROM runs WHERE work_item_id = r.work_item_id)`, string(list))
 	if err != nil {
 		return nil, err
 	}
@@ -334,20 +354,24 @@ func (s *Store) Runs(ctx context.Context, itemID int64) ([]domain.Run, error) {
 
 // Events lists the timeline of an item, oldest first.
 func (s *Store) Events(ctx context.Context, itemID int64) ([]domain.Event, error) {
+	return s.events(ctx, `work_item_id = ?`, itemID)
+}
+
+func (s *Store) events(ctx context.Context, where string, args ...any) ([]domain.Event, error) {
 	return queryAll(ctx, s.db, func(r scanner) (e domain.Event, err error) {
 		var payload string
 		if err = r.Scan(&e.ID, &e.ItemID, &e.RunID, &e.Type, &payload, timeInto{&e.CreatedAt}); err == nil {
 			err = json.Unmarshal([]byte(payload), &e.Payload)
 		}
 		return e, err
-	}, `SELECT id, work_item_id, run_id, type, payload, created_at FROM events WHERE work_item_id = ? ORDER BY id`, itemID)
+	}, `SELECT id, work_item_id, run_id, type, payload, created_at FROM events WHERE `+where+` ORDER BY id`, args...)
 }
 
 // CancelQueued cancels an item that has no active run.
 func (s *Store) CancelQueued(ctx context.Context, id int64) error {
 	return s.write(ctx, func(t *tx) error {
 		var active bool
-		if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM runs WHERE work_item_id = ? AND state IN ('starting','running','needs_input'))`, id).Scan(&active); err != nil {
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM runs WHERE work_item_id = ? AND state IN `+liveStates+`)`, id).Scan(&active); err != nil {
 			return err
 		}
 		if active {
@@ -360,51 +384,56 @@ func (s *Store) CancelQueued(ctx context.Context, id int64) error {
 	})
 }
 
-// Requeue puts a failed or cancelled item back in the queue.
-func (s *Store) Requeue(ctx context.Context, id int64) error {
-	return s.write(ctx, func(t *tx) error {
-		if err := t.moveItem(id, domain.ItemQueued); err != nil {
-			return err
-		}
-		var removed bool
-		if err := t.QueryRowContext(ctx, `SELECT p.removed_at IS NOT NULL FROM work_items i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, id).Scan(&removed); err != nil {
-			return err
-		}
-		if removed {
-			return domain.Errorf(domain.Conflict, "the project of this work item was removed")
-		}
-		return t.event(id, nil, "requeued", nil)
-	})
-}
-
 // --- runs ---
 
-// ActiveRuns lists the runs that occupy a slot, oldest first.
-func (s *Store) ActiveRuns(ctx context.Context) ([]domain.Run, error) {
-	return queryAll(ctx, s.db, scanRun, `SELECT `+runColumns+` FROM runs r WHERE r.state IN ('starting','running','needs_input') ORDER BY r.id`)
+const (
+	activeStates = `('starting','running','needs_input')`                                 // these occupy a slot
+	liveStates   = `('starting','running','needs_input','awaiting_approval','in_review')` // not ended
+)
+
+// LiveRuns lists the runs that did not end, oldest first. The runs at a gate
+// are included.
+func (s *Store) LiveRuns(ctx context.Context) ([]domain.Run, error) {
+	return queryAll(ctx, s.db, scanRun, `SELECT `+runColumns+` FROM runs r WHERE r.state IN `+liveStates+` ORDER BY r.id`)
 }
 
-// Claim starts a run for up to n queued items: high priority first, then oldest first.
+// BusySlots counts the runs that occupy a slot.
+func (s *Store) BusySlots(ctx context.Context) (n int, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM runs WHERE state IN `+activeStates).Scan(&n)
+	return n, err
+}
+
+// claimNext selects the queued item to start next: high priority first, then
+// the oldest task. The items of a task share a worktree, thus a task has only
+// one live item at a time.
+const claimNext = `SELECT i.id, i.model FROM work_items i WHERE i.state = 'queued' AND NOT EXISTS (
+		SELECT 1 FROM work_items o WHERE o.task_id = i.task_id AND o.state IN ('running','needs_input','awaiting_approval','in_review'))
+	ORDER BY i.priority DESC, i.task_id, i.position, i.id LIMIT 1`
+
+// Claim starts a run for up to n queued items.
 func (s *Store) Claim(ctx context.Context, n int) ([]domain.Run, error) {
-	var ids []int64
+	runs := []domain.Run{}
 	err := s.write(ctx, func(t *tx) error {
-		items, err := queryAll(ctx, t, func(r scanner) (id int64, err error) { return id, r.Scan(&id) },
-			`SELECT id FROM work_items WHERE state = 'queued' ORDER BY priority DESC, created_at, id LIMIT ?`, max(n, 0))
-		if err != nil {
-			return err
-		}
-		for _, item := range items {
+		for range max(n, 0) {
+			var item, id int64
+			var model string
+			err := t.QueryRowContext(ctx, claimNext).Scan(&item, &model)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
 			if err := t.moveItem(item, domain.ItemRunning); err != nil {
 				return err
 			}
-			res, err := t.ExecContext(ctx, `INSERT INTO runs (work_item_id, attempt, state, started_at, last_activity_at)
-				SELECT ?, coalesce(max(attempt), 0) + 1, 'starting', ?, ? FROM runs WHERE work_item_id = ?`,
-				item, stamp(t.now), stamp(t.now), item)
+			res, err := t.ExecContext(ctx, `INSERT INTO runs (work_item_id, attempt, round, model, state, started_at, last_activity_at)
+				SELECT ?, coalesce(max(attempt), 0) + 1, coalesce(max(round), 0) + 1, ?, 'starting', ?, ? FROM runs WHERE work_item_id = ?`,
+				item, model, stamp(t.now), stamp(t.now), item)
 			if err != nil {
 				return err
 			}
-			id, err := res.LastInsertId()
-			if err != nil {
+			if id, err = res.LastInsertId(); err != nil {
 				return err
 			}
 			if _, err := t.ExecContext(ctx, `UPDATE runs SET rex_label = ? WHERE id = ?`, fmt.Sprintf("orc-run-%d", id), id); err != nil {
@@ -413,28 +442,29 @@ func (s *Store) Claim(ctx context.Context, n int) ([]domain.Run, error) {
 			if err := t.event(item, &id, "claimed", nil); err != nil {
 				return err
 			}
-			ids = append(ids, id)
+			run, err := t.run(id)
+			if err != nil {
+				return err
+			}
+			runs = append(runs, run)
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	runs := make([]domain.Run, 0, len(ids))
-	for _, id := range ids {
-		r, err := s.run(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		runs = append(runs, r)
-	}
-	return runs, nil
+	return runs, err
 }
 
-// SetWorktree records where a run works, before anything is created there.
-func (s *Store) SetWorktree(ctx context.Context, runID int64, path, branch string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE runs SET worktree_path = ?, branch = ? WHERE id = ?`, path, branch, runID)
-	return err
+// PlaceRun records where a run works and the state of the worktree before it.
+// The worktree also becomes the worktree of the task.
+func (s *Store) PlaceRun(ctx context.Context, run domain.Run) error {
+	return s.write(ctx, func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE runs SET worktree_path = ?, branch = ?, base_commit = ?, base_tree = ? WHERE id = ?`,
+			run.Worktree, run.Branch, run.BaseCommit, run.BaseTree, run.ID)
+		if err == nil {
+			_, err = t.ExecContext(ctx, `UPDATE tasks SET worktree_path = ?, branch = ? WHERE id = (SELECT task_id FROM work_items WHERE id = ?)`,
+				run.Worktree, run.Branch, run.ItemID)
+		}
+		return err
+	})
 }
 
 // Move is a state change of a run.
@@ -449,69 +479,102 @@ type Move struct {
 	// Commits is the number of commits that a finished run made.
 	Commits *int
 	Error   string
+	// Snapshot is what the agent produced until the end of the round.
+	Snapshot *domain.Snapshot
+	// NextRound starts a new round.
+	NextRound bool
 }
 
 // MoveRun changes the state of a run and of its item, and writes the event.
 func (s *Store) MoveRun(ctx context.Context, id int64, m Move) error {
-	return s.write(ctx, func(t *tx) error {
-		run, err := scanRun(t.QueryRowContext(ctx, `SELECT `+runColumns+` FROM runs r WHERE r.id = ?`, id))
+	return s.write(ctx, func(t *tx) error { return t.moveRun(id, m) })
+}
+
+func (t *tx) moveRun(id int64, m Move) error {
+	run, err := t.run(id)
+	if err != nil {
+		return err
+	}
+	// A run that needs input can change only what it waits for.
+	if !(run.State == domain.RunNeedsInput && m.To == domain.RunNeedsInput) {
+		if err := domain.CheckRunMove(run.State, m.To); err != nil {
+			return err
+		}
+	}
+	if to := m.To.ItemState(); to != run.State.ItemState() {
+		if err := t.moveItem(run.ItemID, to); err != nil {
+			return err
+		}
+	}
+	if m.At.IsZero() {
+		m.At = t.now
+	}
+	if m.Result == nil && run.State.AtGate() && m.To != domain.RunRunning {
+		m.Result = run.Result // the decision does not change what the agent reported
+	}
+	run.State, run.LastActivityAt = m.To, m.At
+	run.InputKind, run.InputDetail, run.Error = m.Input, m.Detail, m.Error
+	payload := map[string]any{}
+	if m.Block != nil {
+		run.Block = m.Block
+		payload["block_id"] = m.Block.BlockID
+	}
+	if m.Turn && run.TurnStartedAt == nil {
+		run.TurnStartedAt = &m.At
+	}
+	if m.Commits != nil {
+		run.Commits = m.Commits
+	}
+	if m.To.Ended() {
+		run.FinishedAt = &t.now
+	}
+	if m.NextRound {
+		run.Round++
+	}
+	if m.Snapshot != nil {
+		run.HeadCommit = m.Snapshot.Commit
+		if err := t.saveSnapshot(run, *m.Snapshot); err != nil {
+			return err
+		}
+	}
+	var result *string
+	if m.Result != nil {
+		text, err := json.Marshal(m.Result)
 		if err != nil {
 			return err
 		}
-		// A run that needs input can change only what it waits for.
-		if !(run.State == domain.RunNeedsInput && m.To == domain.RunNeedsInput) {
-			if err := domain.CheckRunMove(run.State, m.To); err != nil {
-				return err
-			}
-		}
-		if to := m.To.ItemState(); to != run.State.ItemState() {
-			if err := t.moveItem(run.ItemID, to); err != nil {
-				return err
-			}
-		}
-		if m.At.IsZero() {
-			m.At = t.now
-		}
-		run.State, run.LastActivityAt = m.To, m.At
-		run.InputKind, run.InputDetail, run.Error = m.Input, m.Detail, m.Error
-		payload := map[string]any{}
-		if m.Block != nil {
-			run.Block = m.Block
-			payload["block_id"] = m.Block.BlockID
-		}
-		if m.Turn && run.TurnStartedAt == nil {
-			run.TurnStartedAt = &m.At
-		}
-		if !m.To.Active() {
-			run.FinishedAt, run.Commits = &t.now, m.Commits
-		}
-		var result *string
-		if m.Result != nil {
-			text, err := json.Marshal(m.Result)
-			if err != nil {
-				return err
-			}
-			result = ptr(string(text))
-			payload["summary"] = m.Result.Summary
-		}
-		if m.Error != "" {
-			payload["error"] = m.Error
-		}
-		if m.Input != "" {
-			payload["kind"], payload["detail"] = m.Input, m.Detail
-		}
-		block := domain.BlockRef{}
-		if run.Block != nil {
-			block = *run.Block
-		}
-		if _, err := t.ExecContext(ctx, `UPDATE runs SET state = ?, rex_session_id = nullif(?,''), rex_window_id = nullif(?,''), rex_block_id = nullif(?,''),
-			needs_input_kind = ?, needs_input_detail = ?, result_json = ?, commits = ?, error = ?, turn_started_at = ?, last_activity_at = ?, finished_at = ? WHERE id = ?`,
-			run.State, block.SessionID, block.WindowID, block.BlockID, run.InputKind, run.InputDetail, result, run.Commits, run.Error,
-			stampPtr(run.TurnStartedAt), stamp(run.LastActivityAt), stampPtr(run.FinishedAt), id); err != nil {
+		result = ptr(string(text))
+		payload["summary"] = m.Result.Summary
+	}
+	if m.Error != "" {
+		payload["error"] = m.Error
+	}
+	if m.Input != "" {
+		payload["kind"] = m.Input
+	}
+	if m.Detail != "" {
+		payload["detail"] = m.Detail
+	}
+	if m.To.AtGate() || m.NextRound {
+		payload["round"] = run.Round
+	}
+	block := domain.BlockRef{}
+	if run.Block != nil {
+		block = *run.Block
+	}
+	if m.Block != nil {
+		if _, err := t.ExecContext(t.ctx, `UPDATE tasks SET rex_window_id = ? WHERE id = (SELECT task_id FROM work_items WHERE id = ? AND kind = 'step')`,
+			block.WindowID, run.ItemID); err != nil {
 			return err
 		}
-		return t.event(run.ItemID, &id, string(m.To), payload)
-	})
+	}
+	if _, err := t.ExecContext(t.ctx, `UPDATE runs SET state = ?, round = ?, head_commit = ?, rex_session_id = nullif(?,''), rex_window_id = nullif(?,''), rex_block_id = nullif(?,''),
+			needs_input_kind = ?, needs_input_detail = ?, result_json = ?, commits = ?, error = ?, turn_started_at = ?, last_activity_at = ?, finished_at = ? WHERE id = ?`,
+		run.State, run.Round, run.HeadCommit, block.SessionID, block.WindowID, block.BlockID, run.InputKind, run.InputDetail, result, run.Commits, run.Error,
+		stampPtr(run.TurnStartedAt), stamp(run.LastActivityAt), stampPtr(run.FinishedAt), id); err != nil {
+		return err
+	}
+	return t.event(run.ItemID, &id, string(m.To), payload)
 }
 
 // TouchRun records activity that does not change the state.
@@ -539,8 +602,8 @@ func (s *Store) AddRunEvent(ctx context.Context, run domain.Run, typ string, pay
 	return s.write(ctx, func(t *tx) error { return t.event(run.ItemID, &run.ID, typ, payload) })
 }
 
-func (s *Store) run(ctx context.Context, id int64) (domain.Run, error) {
-	return scanRun(s.db.QueryRowContext(ctx, `SELECT `+runColumns+` FROM runs r WHERE r.id = ?`, id))
+func (t *tx) run(id int64) (domain.Run, error) {
+	return scanRun(t.QueryRowContext(t.ctx, `SELECT `+runColumns+` FROM runs r WHERE r.id = ?`, id))
 }
 
 // --- scan helpers ---
@@ -570,15 +633,15 @@ func queryAll[T any](ctx context.Context, q querier, scan func(scanner) (T, erro
 }
 
 func scanItem(r scanner) (i domain.Item, err error) {
-	err = r.Scan(&i.ID, &i.ProjectID, &i.Project, &i.Title, &i.Prompt, &i.State, &i.Priority, &i.PermissionMode, &i.Source,
+	err = r.Scan(&i.ID, &i.TaskID, &i.TaskTitle, &i.StepID, &i.Kind, &i.Position, &i.Model, &i.Gate, &i.Criteria, &i.ProjectID, &i.Project, &i.Title, &i.Prompt, &i.State, &i.Priority, &i.PermissionMode, &i.Source,
 		timeInto{&i.CreatedAt}, timeInto{&i.UpdatedAt})
 	return i, err
 }
 
 func scanRun(r scanner) (run domain.Run, err error) {
 	var session, window, block, result, turn, finished sql.NullString
-	err = r.Scan(&run.ID, &run.ItemID, &run.Attempt, &run.State, &session, &window, &block, &run.Label,
-		&run.Worktree, &run.Branch, &run.InputKind, &run.InputDetail, &result, &run.Commits, &run.Error,
+	err = r.Scan(&run.ID, &run.ItemID, &run.Attempt, &run.Round, &run.Model, &run.State, &session, &window, &block, &run.Label,
+		&run.Worktree, &run.Branch, &run.BaseCommit, &run.BaseTree, &run.HeadCommit, &run.InputKind, &run.InputDetail, &result, &run.Commits, &run.Error,
 		timeInto{&run.StartedAt}, &turn, timeInto{&run.LastActivityAt}, &finished)
 	if err != nil {
 		return run, err

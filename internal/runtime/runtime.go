@@ -38,6 +38,17 @@ type StartSpec struct {
 	Label string
 	Cwd   string
 	Argv  []string
+	Tab   Tab
+}
+
+// Tab says in which tab of the terminal the block goes.
+type Tab struct {
+	// Title names a new tab.
+	Title string
+	// Blocks are the known blocks of the tab, latest first. The new block goes
+	// on the right side of the first one that still exists, and all the panes
+	// get the same width. If none exists, the block gets a new tab.
+	Blocks []domain.BlockRef
 }
 
 // Status is the condition of a block.

@@ -1,11 +1,28 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import type { InputKind } from "./api";
+import type { InputKind, Item, ItemState, TaskState } from "./api";
 
 export const kindLabel: Record<InputKind, string> = {
   message: "Waits for a message",
   question: "Asks a question",
   permission: "Asks for permission",
 };
+
+export const stateLabel: Record<ItemState | TaskState, string> = {
+  blocked: "Waits for a step",
+  queued: "Queued",
+  running: "Running",
+  needs_input: "Needs you",
+  awaiting_approval: "Needs approval",
+  in_review: "In review",
+  done: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+/** The task and the step of an item. A plain item has no interesting step. */
+export function stepOf(item: Item): string {
+  return item.step_id === "main" ? "" : `${item.task_title} · ${item.step_id}`;
+}
 
 /** The current time. It changes each second. */
 export function useNow(): number {

@@ -58,15 +58,9 @@ func (r *Rex) Start(ctx context.Context, spec runtime.StartSpec) (domain.BlockRe
 	if err != nil {
 		return domain.BlockRef{}, err
 	}
-	var out struct {
-		WindowID string   `json:"window_id"`
-		BlockIDs []string `json:"block_ids"`
-	}
-	args := []string{"run", "-s", session, "--label", spec.Label, "-c", spec.Cwd, "--focus=false", "--keep-open", "--json", "--"}
-	err = r.runJSON(ctx, &out, append(args, spec.Argv...)...)
-	if err == nil && (len(out.BlockIDs) == 0 || out.WindowID == "") {
-		err = errors.New("rex run: the output has no block ID or window ID")
-	}
+	args := []string{"-s", session, "--label", spec.Label, "-c", spec.Cwd, "--focus=false", "--keep-open", "--json", "--"}
+	args = append(args, spec.Argv...)
+	block, err := r.place(ctx, session, spec.Tab, args)
 	if err != nil {
 		// The command can fail after Rex made the block, for example on a timeout.
 		if b, findErr := r.Find(ctx, spec.Label); findErr == nil && b != nil {
@@ -74,7 +68,142 @@ func (r *Rex) Start(ctx context.Context, spec runtime.StartSpec) (domain.BlockRe
 		}
 		return domain.BlockRef{}, err
 	}
+	return block, nil
+}
+
+// place makes the block next to a block of the tab, or in a new tab.
+func (r *Rex) place(ctx context.Context, session string, tab runtime.Tab, args []string) (domain.BlockRef, error) {
+	var out struct {
+		WindowID string   `json:"window_id"`
+		BlockIDs []string `json:"block_ids"`
+	}
+	beside, err := r.firstExisting(ctx, session, tab.Blocks)
+	if err != nil {
+		return domain.BlockRef{}, err
+	}
+	if beside != nil {
+		args = append([]string{"split", "-b", beside.BlockID, "--split", "right"}, args...)
+	} else {
+		args = append([]string{"run"}, args...)
+	}
+	if err := r.runJSON(ctx, &out, args...); err != nil {
+		return domain.BlockRef{}, err
+	}
+	if beside != nil {
+		out.WindowID = beside.WindowID // rex split does not report it
+	}
+	if len(out.BlockIDs) == 0 || out.WindowID == "" {
+		return domain.BlockRef{}, fmt.Errorf("rex %s: the output has no block ID or window ID", args[0])
+	}
+	// The look of the tab is not important enough to stop an agent.
+	if beside != nil {
+		err = r.tile(ctx, session, out.WindowID)
+	} else if tab.Title != "" {
+		_, err = r.run(ctx, "", "window", "rename", "-s", session, out.WindowID, windowLabel(tab.Title))
+	}
+	if err != nil {
+		slog.Warn("cannot arrange a tab", "window", out.WindowID, "error", err)
+	}
 	return domain.BlockRef{SessionID: session, WindowID: out.WindowID, BlockID: out.BlockIDs[0]}, nil
+}
+
+// firstExisting returns the first block that is still in the session, with the
+// window that contains it now.
+func (r *Rex) firstExisting(ctx context.Context, session string, candidates []domain.BlockRef) (*domain.BlockRef, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	blocks, err := r.blocks(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range candidates {
+		for _, b := range blocks {
+			if b.BlockID == c.BlockID && b.WindowID != "" {
+				return &domain.BlockRef{SessionID: session, WindowID: b.WindowID, BlockID: b.BlockID}, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// windowLabel obeys the limits of Rex: 128 characters and no control characters.
+func windowLabel(title string) string {
+	label := []rune(strings.Join(strings.Fields(clean(title)), " "))
+	if len(label) > 120 {
+		label = append(label[:119], '…')
+	}
+	return string(label)
+}
+
+// pane is a node in the layout of a window: a block or a split.
+type pane struct {
+	BlockID string `json:"block_id"`
+	Split   *struct {
+		Direction string `json:"direction"`
+		Before    pane   `json:"before"`
+		After     pane   `json:"after"`
+	} `json:"split"`
+}
+
+// border is a split between two groups of panes.
+type border struct {
+	before, after string
+	ratio         float64
+}
+
+// borders gives the ratios that make all the panes side by side equally wide.
+// It returns nil if a pane is above a different one, because then the user
+// arranged the tab.
+func (p pane) borders() (panes []string, out []border) {
+	if p.Split == nil {
+		return []string{p.BlockID}, nil
+	}
+	if p.Split.Direction != "horizontal" {
+		return nil, nil
+	}
+	left, leftBorders := p.Split.Before.borders()
+	right, rightBorders := p.Split.After.borders()
+	if left == nil || right == nil {
+		return nil, nil
+	}
+	panes = append(left, right...)
+	out = append([]border{{before: left[len(left)-1], after: right[0], ratio: float64(len(left)) / float64(len(panes))}}, leftBorders...)
+	return panes, append(out, rightBorders...)
+}
+
+func (r *Rex) tile(ctx context.Context, session, window string) error {
+	var out struct {
+		Windows []struct {
+			WindowID string `json:"window_id"`
+			Layers   []struct {
+				Kind   string `json:"kind"`
+				Layout pane   `json:"layout"`
+			} `json:"layers"`
+		} `json:"windows"`
+	}
+	if err := r.runJSON(ctx, &out, "window", "ls", "-s", session, "--json"); err != nil {
+		return err
+	}
+	for _, w := range out.Windows {
+		for _, layer := range w.Layers {
+			if w.WindowID != window || layer.Kind != "tiled" {
+				continue
+			}
+			_, borders := layer.Layout.borders()
+			for _, b := range borders {
+				args, err := json.Marshal(map[string]any{"session_id": session, "direction": "horizontal",
+					"before_block_id": b.before, "after_block_id": b.after, "ratio": b.ratio})
+				if err != nil {
+					return err
+				}
+				if _, err := r.run(ctx, "", "api", "call", "session.resize_pane", string(args)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // Find implements runtime.Runtime.
@@ -83,26 +212,34 @@ func (r *Rex) Find(ctx context.Context, label string) (*domain.BlockRef, error) 
 	if err != nil || session == "" {
 		return nil, err
 	}
-	var out struct {
-		Blocks []struct {
-			BlockID  string `json:"block_id"`
-			WindowID string `json:"window_id"`
-			Label    string `json:"label"`
-		} `json:"blocks"`
-	}
-	err = r.runJSON(ctx, &out, "block", "ls", "-s", session, "--json")
-	if errors.Is(err, errNotFound) {
-		return nil, nil
-	}
+	blocks, err := r.blocks(ctx, session)
 	if err != nil {
 		return nil, err
 	}
-	for _, b := range out.Blocks {
+	for _, b := range blocks {
 		if b.Label == label {
 			return &domain.BlockRef{SessionID: session, WindowID: b.WindowID, BlockID: b.BlockID}, nil
 		}
 	}
 	return nil, nil
+}
+
+type listedBlock struct {
+	BlockID  string `json:"block_id"`
+	WindowID string `json:"window_id"`
+	Label    string `json:"label"`
+}
+
+// blocks lists the blocks of a session. A session that is gone has none.
+func (r *Rex) blocks(ctx context.Context, session string) ([]listedBlock, error) {
+	var out struct {
+		Blocks []listedBlock `json:"blocks"`
+	}
+	err := r.runJSON(ctx, &out, "block", "ls", "-s", session, "--json")
+	if errors.Is(err, errNotFound) {
+		return nil, nil
+	}
+	return out.Blocks, err
 }
 
 // Status implements runtime.Runtime.

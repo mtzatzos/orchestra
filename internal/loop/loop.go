@@ -1,6 +1,8 @@
 // Package loop contains the control loop. One goroutine makes all the state
 // changes of runs: it applies signals and commands when they arrive, and on
 // each tick it reconciles the database with the runtime.
+//
+// loop.go controls the runs, and gate.go the decisions at the end of a round.
 package loop
 
 import (
@@ -9,11 +11,13 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/mtzatzos/orchestra/internal/domain"
 	"github.com/mtzatzos/orchestra/internal/gitx"
+	"github.com/mtzatzos/orchestra/internal/mailbox"
 	"github.com/mtzatzos/orchestra/internal/runtime"
 	"github.com/mtzatzos/orchestra/internal/store"
 	"github.com/mtzatzos/orchestra/internal/worker"
@@ -26,6 +30,7 @@ type Config struct {
 	IdleTimeout    time.Duration
 	WorktreeDir    string
 	PermissionMode string // for items that do not set one
+	MaxFileSize    int64  // larger artifacts have no preview
 }
 
 // Loop is the control loop. Its methods are safe for concurrent use.
@@ -168,39 +173,124 @@ func (l *Loop) Cancel(ctx context.Context, itemID int64) error {
 		if err != nil {
 			return err
 		}
-		if item.Run == nil || !item.Run.State.Active() {
-			return l.store.CancelQueued(ctx, itemID)
+		return l.cancel(ctx, item)
+	})
+}
+
+// CancelTask cancels all the items of a task that did not end.
+func (l *Loop) CancelTask(ctx context.Context, taskID int64) error {
+	return l.do(ctx, func(ctx context.Context) error {
+		if _, err := l.store.Task(ctx, taskID); err != nil {
+			return err
 		}
-		run, block := *item.Run, item.Run.Block
-		if block == nil {
-			if block, err = l.runtime.Find(ctx, run.Label); err != nil {
+		items, err := l.store.TaskItems(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		// The live item is first: if its agent cannot be stopped, nothing changes.
+		slices.SortStableFunc(items, func(a, b domain.Item) int { return btoi(live(b)) - btoi(live(a)) })
+		found := false
+		for _, item := range items {
+			switch item.State {
+			case domain.ItemDone, domain.ItemFailed, domain.ItemCancelled:
+				continue
+			}
+			found = true
+			if err := l.cancel(ctx, item); err != nil {
 				return err
 			}
 		}
-		if block != nil {
-			// Close ends the program in all cases. The key only lets it stop cleanly.
-			if err := l.runtime.Press(ctx, *block, "ctrl+c"); err != nil {
-				slog.Debug("cannot interrupt the agent", "run", run.ID, "error", err)
-			}
-			if err := l.runtime.Close(ctx, *block); err != nil {
-				return fmt.Errorf("the agent was not stopped: %w", err)
-			}
+		if !found {
+			return domain.Errorf(domain.Conflict, "task %d has no active work items", taskID)
 		}
-		if err := l.store.MoveRun(ctx, run.ID, store.Move{To: domain.RunCancelled, Commits: l.countCommits(ctx, item)}); err != nil {
-			return err
-		}
-		l.Wake() // a slot is free
 		return nil
 	})
 }
 
-// Retry puts a failed or cancelled item back in the queue.
-func (l *Loop) Retry(ctx context.Context, itemID int64) error {
-	return l.do(ctx, func(ctx context.Context) error {
-		if err := l.store.Requeue(ctx, itemID); err != nil {
+func live(i domain.Item) bool { return i.Run != nil && !i.Run.State.Ended() }
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (l *Loop) cancel(ctx context.Context, item domain.Item) (err error) {
+	if !live(item) {
+		return l.store.CancelQueued(ctx, item.ID)
+	}
+	run, block := *item.Run, item.Run.Block
+	if block == nil {
+		if block, err = l.runtime.Find(ctx, run.Label); err != nil {
 			return err
 		}
-		l.Wake()
+	}
+	if block != nil {
+		// Close ends the program in all cases. The key only lets it stop cleanly.
+		if err := l.runtime.Press(ctx, *block, "ctrl+c"); err != nil {
+			slog.Debug("cannot interrupt the agent", "run", run.ID, "error", err)
+		}
+		if err := l.runtime.Close(ctx, *block); err != nil {
+			return fmt.Errorf("the agent was not stopped: %w", err)
+		}
+	}
+	if err := l.store.MoveRun(ctx, run.ID, store.Move{To: domain.RunCancelled, Commits: l.countCommits(ctx, item)}); err != nil {
+		return err
+	}
+	l.Wake() // a slot is free
+	return nil
+}
+
+// Retry puts a failed or cancelled item back in the queue. An empty model
+// keeps the model of the item.
+func (l *Loop) Retry(ctx context.Context, itemID int64, model string) error {
+	return l.do(ctx, func(ctx context.Context) error {
+		defer l.Wake()
+		return l.store.Requeue(ctx, itemID, model)
+	})
+}
+
+// RetryTask puts all the failed and cancelled items of a task back in the queue.
+func (l *Loop) RetryTask(ctx context.Context, taskID int64) error {
+	return l.do(ctx, func(ctx context.Context) error {
+		if _, err := l.store.Task(ctx, taskID); err != nil {
+			return err
+		}
+		defer l.Wake()
+		return l.store.RequeueTask(ctx, taskID)
+	})
+}
+
+// CleanUp closes the terminals of a finished task and removes its worktree.
+// The branch stays.
+func (l *Loop) CleanUp(ctx context.Context, taskID int64) error {
+	return l.do(ctx, func(ctx context.Context) error {
+		task, err := l.store.Task(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		if task.State != domain.TaskDone && task.State != domain.TaskCancelled {
+			return domain.Errorf(domain.Conflict, "task %d is %s; only a done or cancelled task can be cleaned up", taskID, task.State)
+		}
+		project, err := l.store.Project(ctx, task.ProjectID)
+		if err != nil {
+			return err
+		}
+		if task.Worktree != "" {
+			if err := gitx.RemoveWorktree(ctx, project.RepoPath, task.Worktree); err != nil {
+				return domain.Errorf(domain.Conflict, "the worktree %s was not removed: %s", task.Worktree, err)
+			}
+		}
+		blocks, err := l.store.TaskBlocks(ctx, taskID, domain.KindStep, domain.KindConductor)
+		if err != nil {
+			return err
+		}
+		for _, b := range blocks {
+			if err := l.runtime.Close(ctx, b); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 }
@@ -234,13 +324,13 @@ func (l *Loop) tick(ctx context.Context) {
 		// Nothing is known about the agents, thus no state changes.
 		slog.Warn("rex cannot be reached", "error", reachErr)
 	}
-	active, err := l.store.ActiveRuns(ctx)
+	busy, err := l.store.BusySlots(ctx)
 	if err != nil {
-		slog.Error("cannot read the active runs", "error", err)
+		slog.Error("cannot count the active runs", "error", err)
 	}
 	now := time.Now().UTC()
 	l.mu.Lock()
-	l.status.LastTick, l.status.ActiveRuns = &now, len(active)
+	l.status.LastTick, l.status.ActiveRuns = &now, busy
 	l.status.RexReachable, l.status.RexError = reachErr == nil, ""
 	if reachErr != nil {
 		l.status.RexError = reachErr.Error()
@@ -251,7 +341,7 @@ func (l *Loop) tick(ctx context.Context) {
 }
 
 func (l *Loop) reconcileAndDispatch(ctx context.Context) error {
-	runs, err := l.store.ActiveRuns(ctx)
+	runs, err := l.store.LiveRuns(ctx)
 	if err != nil {
 		return err
 	}
@@ -266,10 +356,11 @@ func (l *Loop) reconcileAndDispatch(ctx context.Context) error {
 		}
 	}
 	l.recovered = l.recovered || complete
-	if runs, err = l.store.ActiveRuns(ctx); err != nil {
+	busy, err := l.store.BusySlots(ctx)
+	if err != nil {
 		return err
 	}
-	claimed, err := l.store.Claim(ctx, l.cfg.MaxConcurrency-len(runs))
+	claimed, err := l.store.Claim(ctx, l.cfg.MaxConcurrency-busy)
 	if err != nil {
 		return err
 	}
@@ -282,6 +373,9 @@ func (l *Loop) reconcileAndDispatch(ctx context.Context) error {
 }
 
 func (l *Loop) reconcile(ctx context.Context, run domain.Run) error {
+	if run.State.AtGate() {
+		return nil // a decision is necessary, not an agent
+	}
 	// Dispatch is synchronous. Thus a run that is still in "starting" here was
 	// interrupted when orc stopped.
 	if run.State == domain.RunStarting {
@@ -294,15 +388,17 @@ func (l *Loop) reconcile(ctx context.Context, run domain.Run) error {
 		}
 		return l.store.MoveRun(ctx, run.ID, store.Move{To: domain.RunRunning, Block: block, At: run.StartedAt})
 	}
-	if result, _ := l.worker.Result(run.Worktree); result != nil {
-		return l.finish(ctx, run, "")
-	}
 	status, err := l.runtime.Status(ctx, *run.Block)
 	if err != nil {
 		return err
 	}
 	if !status.Alive {
 		return l.finish(ctx, run, "agent exited without a result")
+	}
+	// An agent that still works can change files after it wrote the result.
+	// The next step uses the same worktree, thus the turn must end first.
+	if result, _ := mailbox.Result(run.Worktree); result != nil && (status.Signal == nil || status.Signal.Kind == domain.SignalIdle) {
+		return l.finish(ctx, run, "")
 	}
 	if status.Signal != nil {
 		if err := l.apply(ctx, run, *status.Signal); err != nil {
@@ -345,27 +441,63 @@ func (l *Loop) start(ctx context.Context, run domain.Run) (domain.BlockRef, erro
 	if err != nil {
 		return none, err
 	}
-	path := filepath.Join(l.cfg.WorktreeDir, domain.Slug(project.Name), fmt.Sprintf("%d-%d", item.ID, run.Attempt))
-	branch := fmt.Sprintf("orc/%d-%s", item.ID, domain.Slug(item.Title))
-	if run.Attempt > 1 {
-		branch += fmt.Sprintf("-%d", run.Attempt)
-	}
-	if err := l.store.SetWorktree(ctx, run.ID, path, branch); err != nil {
+	task, err := l.store.Task(ctx, item.TaskID)
+	if err != nil {
 		return none, err
 	}
-	if err := gitx.EnsureWorktree(ctx, project.RepoPath, path, branch, project.BaseBranch); err != nil {
+	first := task.Branch == ""
+	if first {
+		task.Worktree = filepath.Join(l.cfg.WorktreeDir, domain.Slug(project.Name), fmt.Sprintf("task-%d", task.ID))
+		task.Branch = fmt.Sprintf("orc/task-%d-%s", task.ID, domain.Slug(task.Title))
+	}
+	if err := gitx.EnsureWorktree(ctx, project.RepoPath, task.Worktree, task.Branch, project.BaseBranch, !first); err != nil {
 		return none, err
 	}
-	if err := l.worker.Prepare(path, item.Prompt); err != nil {
+	step := task.Workflow.StepOf(item.StepID)
+	if step == nil {
+		return none, fmt.Errorf("the workflow has no step %q", item.StepID)
+	}
+	runs, err := l.store.Runs(ctx, item.ID)
+	if err != nil {
 		return none, err
 	}
-	return l.runtime.Start(ctx, runtime.StartSpec{Label: run.Label, Cwd: path, Argv: l.worker.Command(item.PermissionMode)})
+	note := ""
+	if len(runs) > 1 {
+		note = "An earlier attempt at this task ended. Its files and commits are still in this directory. Examine them before you continue."
+		if e := runs[1].Error; e != "" {
+			note += " The earlier attempt ended with this error: " + e
+		}
+	}
+	run.Worktree, run.Branch = task.Worktree, task.Branch
+	if run.BaseTree == "" {
+		// The work of the earlier attempts is part of the step.
+		if last := runs[len(runs)-1]; last.BaseTree != "" {
+			run.BaseCommit, run.BaseTree = last.BaseCommit, last.BaseTree
+		} else if run.BaseCommit, run.BaseTree, err = gitx.Base(ctx, run.Worktree, step.Outputs); err != nil {
+			return none, err
+		}
+	}
+	if err := l.store.PlaceRun(ctx, run); err != nil {
+		return none, err
+	}
+	message, err := mailbox.Prepare(run.Worktree, item.Prompt, note)
+	if err != nil {
+		return none, err
+	}
+	blocks, err := l.store.TaskBlocks(ctx, task.ID, domain.KindStep)
+	if err != nil {
+		return none, err
+	}
+	l.journal(run, "Step %s started: %s (attempt %d)", item.StepID, item.Title, run.Attempt)
+	return l.runtime.Start(ctx, runtime.StartSpec{Label: run.Label, Cwd: run.Worktree,
+		Argv: l.worker.Command(worker.LaunchOptions{Message: message, PermissionMode: item.PermissionMode, Model: run.Model}),
+		Tab:  runtime.Tab{Title: fmt.Sprintf("Task %d: %s", task.ID, task.Title), Blocks: blocks}})
 }
 
 // --- signals ---
 
 func (l *Loop) receive(ctx context.Context, s domain.Signal) error {
-	runs, err := l.store.ActiveRuns(ctx)
+	runs, err := l.store.LiveRuns(ctx)
 	if err != nil {
 		return err
 	}
@@ -378,6 +510,9 @@ func (l *Loop) receive(ctx context.Context, s domain.Signal) error {
 }
 
 func (l *Loop) apply(ctx context.Context, run domain.Run, s domain.Signal) error {
+	if run.State.AtGate() {
+		return nil
+	}
 	if s.Kind == domain.SignalExited {
 		return l.finish(ctx, run, "agent exited without a result")
 	}
@@ -403,7 +538,7 @@ func (l *Loop) apply(ctx context.Context, run domain.Run, s domain.Signal) error
 		}
 		fallthrough
 	case domain.SignalTurnEnded:
-		if result, _ := l.worker.Result(run.Worktree); result != nil {
+		if result, _ := mailbox.Result(run.Worktree); result != nil {
 			return l.finish(ctx, run, "")
 		}
 		return l.needInput(ctx, run, s, domain.InputMessage)
@@ -420,18 +555,22 @@ func (l *Loop) needInput(ctx context.Context, run domain.Run, s domain.Signal, k
 	return l.store.MoveRun(ctx, run.ID, store.Move{To: domain.RunNeedsInput, Input: kind, Detail: s.Detail, At: s.At})
 }
 
-// finish ends a run. The result file decides; without one, the run failed for
-// the given reason.
+// finish ends a round. The result file decides; without one, the run failed for
+// the given reason. A successful round of a step with a gate waits there.
 func (l *Loop) finish(ctx context.Context, run domain.Run, reason string) error {
 	item, err := l.store.Item(ctx, run.ItemID)
 	if err != nil {
 		return err
 	}
-	result, resultErr := l.worker.Result(run.Worktree)
+	result, resultErr := mailbox.Result(run.Worktree)
 	move := store.Move{Result: result, Commits: l.countCommits(ctx, item)}
 	switch {
 	case result != nil && result.Status == "success":
-		move.To = domain.RunSucceeded
+		move.To, err = l.gate(ctx, item)
+		if err != nil {
+			return err
+		}
+		move.Snapshot, move.Detail = l.snapshot(ctx, item)
 	case result != nil:
 		move.To, move.Error = domain.RunFailed, result.Summary
 	default:
@@ -446,6 +585,11 @@ func (l *Loop) finish(ctx context.Context, run domain.Run, reason string) error 
 	if err := l.store.MoveRun(ctx, run.ID, move); err != nil {
 		return err
 	}
+	if result != nil {
+		l.journal(run, "Step %s, round %d ended (%s): %s", item.StepID, run.Round, result.Status, result.Summary)
+	} else {
+		l.journal(run, "Step %s, round %d failed: %s", item.StepID, run.Round, move.Error)
+	}
 	l.Wake() // a slot is free
 	return nil
 }
@@ -455,15 +599,29 @@ func (l *Loop) countCommits(ctx context.Context, item domain.Item) *int {
 	if item.Run.Branch == "" {
 		return nil
 	}
-	project, err := l.store.Project(ctx, item.ProjectID)
-	if err == nil {
-		var n int
-		if n, err = gitx.CountCommits(ctx, project.RepoPath, project.BaseBranch, item.Run.Branch); err == nil {
-			return &n
+	since := item.Run.BaseCommit
+	if since == "" { // a run of the first version of orc
+		project, err := l.store.Project(ctx, item.ProjectID)
+		if err != nil {
+			slog.Warn("cannot count the commits", "item", item.ID, "error", err)
+			return nil
 		}
+		since = "refs/heads/" + project.BaseBranch
 	}
-	slog.Warn("cannot count the commits", "item", item.ID, "error", err)
-	return nil
+	n, err := gitx.CountCommits(ctx, item.Run.Worktree, since)
+	if err != nil {
+		slog.Warn("cannot count the commits", "item", item.ID, "error", err)
+		return nil
+	}
+	return &n
+}
+
+// journal adds a line to the journal of the task. It is only information, thus
+// an error does not stop the work.
+func (l *Loop) journal(run domain.Run, format string, args ...any) {
+	if err := mailbox.Journal(run.Worktree, format, args...); err != nil {
+		slog.Warn("cannot write the journal", "run", run.ID, "error", err)
+	}
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

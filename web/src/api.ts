@@ -2,7 +2,18 @@
 import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
-export type ItemState = "queued" | "running" | "needs_input" | "done" | "failed" | "cancelled";
+export type ItemState =
+  | "blocked"
+  | "queued"
+  | "running"
+  | "needs_input"
+  | "awaiting_approval"
+  | "in_review"
+  | "done"
+  | "failed"
+  | "cancelled";
+export type TaskState = "running" | "needs_input" | "done" | "failed" | "cancelled";
+export type Gate = "none" | "human" | "conductor";
 export type InputKind = "message" | "question" | "permission";
 
 export interface Project {
@@ -15,6 +26,8 @@ export interface Project {
 export interface Run {
   id: number;
   attempt: number;
+  round: number;
+  model: string;
   state: string;
   block: { block_id: string } | null;
   worktree_path: string;
@@ -30,6 +43,14 @@ export interface Run {
 
 export interface Item {
   id: number;
+  task_id: number;
+  task_title: string;
+  step_id: string;
+  kind: "step" | "expand" | "conductor";
+  position: number;
+  model: string;
+  gate: Gate;
+  criteria: string;
   project: string;
   title: string;
   prompt: string;
@@ -43,6 +64,59 @@ export interface Item {
 
 export interface ItemDetail extends Item {
   runs: Run[];
+}
+
+export interface Step {
+  id: string;
+  title: string;
+  gate: Gate;
+  model: string;
+  needs: string[];
+  for_each?: { from: string };
+}
+
+export interface Workflow {
+  name: string;
+  description?: string;
+  inputs: { name: string; type: "text" | "string"; label: string }[];
+  steps: Step[];
+}
+
+export interface WorkflowInfo {
+  name: string;
+  description: string;
+  origin: "project" | "user";
+  path: string;
+  error?: string;
+  workflow: Workflow;
+}
+
+export interface Task {
+  id: number;
+  project: string;
+  title: string;
+  workflow: Workflow;
+  input: Record<string, string>;
+  state: TaskState;
+  worktree_path: string;
+  branch: string;
+  created_at: string;
+  items: Item[];
+}
+
+export interface Artifact {
+  id: number;
+  round: number;
+  path: string;
+  size: number;
+  /** null when the file is binary or too large, and in lists. */
+  content: string | null;
+}
+
+export interface FileChange {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  patch: string | null;
 }
 
 export interface TimelineEvent {
@@ -81,13 +155,25 @@ export interface NewItem {
   prompt: string;
   priority: number;
   permission_mode: string;
+  model: string;
+}
+
+export interface NewTask {
+  project: string;
+  workflow: string;
+  title: string;
+  input: Record<string, string>;
 }
 
 export const api = {
   addItem: (item: NewItem) => call<Item>("POST", "/items", { ...item, source: "ui" }),
   reply: (id: number, reply: { text: string } | { keys: string[] }) => call("POST", `/items/${id}/reply`, reply),
   cancel: (id: number) => call("POST", `/items/${id}/cancel`),
-  retry: (id: number) => call("POST", `/items/${id}/retry`),
+  retry: (id: number, model = "") => call("POST", `/items/${id}/retry`, { model }),
+  approve: (id: number) => call("POST", `/items/${id}/approve`),
+  requestChanges: (id: number, comment: string) => call("POST", `/items/${id}/request-changes`, { comment }),
+  addTask: (task: NewTask) => call<Task>("POST", "/tasks", { ...task, source: "ui" }),
+  taskAction: (id: number, action: "cancel" | "retry" | "cleanup") => call("POST", `/tasks/${id}/${action}`),
   addProject: (p: { name: string; repo_path: string; base_branch: string }) => call<Project>("POST", "/projects", p),
   removeProject: (id: number) => call("DELETE", `/projects/${id}`),
 };
@@ -99,6 +185,10 @@ const keys = {
   item: (id: number) => ["item", id] as const,
   events: (id: number) => ["events", id] as const,
   terminal: (id: number) => ["terminal", id] as const,
+  tasks: ["tasks"] as const,
+  taskEvents: (id: number) => ["task-events", id] as const,
+  /** Everything about the rounds of an item starts with this key. */
+  round: (id: number) => ["round", id] as const,
 };
 
 export const projectsKey = keys.projects;
@@ -110,6 +200,32 @@ export const useItem = (id: number) =>
   useQuery({ queryKey: keys.item(id), queryFn: () => call<ItemDetail>("GET", `/items/${id}`) });
 export const useEvents = (id: number) =>
   useQuery({ queryKey: keys.events(id), queryFn: () => call<TimelineEvent[]>("GET", `/items/${id}/events`) });
+
+export const useTasks = () => useQuery({ queryKey: keys.tasks, queryFn: () => call<Task[]>("GET", "/tasks") });
+export const useTaskEvents = (id: number) =>
+  useQuery({ queryKey: keys.taskEvents(id), queryFn: () => call<TimelineEvent[]>("GET", `/tasks/${id}/events`) });
+export const useWorkflows = (project: string) =>
+  useQuery({
+    queryKey: ["workflows", project],
+    queryFn: () => call<WorkflowInfo[]>("GET", `/workflows?project=${encodeURIComponent(project)}`),
+    enabled: project !== "",
+    staleTime: 0, // the files change without a message
+  });
+export const useArtifacts = (id: number, round: number) =>
+  useQuery({
+    queryKey: [...keys.round(id), "artifacts", round],
+    queryFn: () => call<{ artifacts: Artifact[] }>("GET", `/items/${id}/artifacts?round=${round}`),
+  });
+export const useArtifact = (id: number, artifact: number) =>
+  useQuery({
+    queryKey: [...keys.round(id), "artifact", artifact],
+    queryFn: () => call<Artifact>("GET", `/items/${id}/artifacts/${artifact}`),
+  });
+export const useChanges = (id: number, round: number) =>
+  useQuery({
+    queryKey: [...keys.round(id), "changes", round],
+    queryFn: () => call<{ files: FileChange[] }>("GET", `/items/${id}/changes?round=${round}`),
+  });
 
 /** The terminal is read again every two seconds while the run is active. */
 export const useTerminal = (id: number, enabled: boolean, active: boolean) =>
@@ -133,6 +249,14 @@ function upsertItem(client: QueryClient, item: Item) {
   });
 }
 
+function upsertTask(client: QueryClient, task: Task) {
+  client.setQueryData<Task[]>(keys.tasks, (list) => {
+    if (!list) return list;
+    return list.some((t) => t.id === task.id) ? list.map((t) => (t.id === task.id ? task : t)) : [task, ...list];
+  });
+  void client.invalidateQueries({ queryKey: keys.taskEvents(task.id) });
+}
+
 /** Keeps the cache equal to the server. Returns false while there is no connection. */
 export function useLiveUpdates(): boolean {
   const client = useQueryClient();
@@ -148,6 +272,8 @@ export function useLiveUpdates(): boolean {
     source.onerror = () => setConnected(false);
     on<Item>("item.created", (item) => upsertItem(client, item));
     on<Item>("item.updated", (item) => upsertItem(client, item));
+    on<Task>("task.created", (task) => upsertTask(client, task));
+    on<Task>("task.updated", (task) => upsertTask(client, task));
     on<Status>("status.updated", (status) => client.setQueryData(keys.status, status));
     on<TimelineEvent>("event.appended", (event) => {
       client.setQueryData<TimelineEvent[]>(keys.events(event.work_item_id), (list) =>

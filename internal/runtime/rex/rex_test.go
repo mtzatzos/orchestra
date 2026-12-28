@@ -2,6 +2,7 @@ package rex
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -135,4 +136,61 @@ func eventually(t *testing.T, ok func() bool) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatal("the condition did not become true")
+}
+
+func TestBorders(t *testing.T) {
+	var layout pane
+	text := `{"split":{"direction":"horizontal","before":{"block_id":"a"},"after":{"split":{"direction":"horizontal",
+		"before":{"block_id":"b"},"after":{"split":{"direction":"horizontal","before":{"block_id":"c"},"after":{"block_id":"d"}}}}}}}`
+	if err := json.Unmarshal([]byte(text), &layout); err != nil {
+		t.Fatal(err)
+	}
+	_, got := layout.borders()
+	if want := "[{a b 0.25} {b c 0.3333333333333333} {c d 0.5}]"; fmt.Sprint(got) != want {
+		t.Errorf("%v, want %s", got, want)
+	}
+	if err := json.Unmarshal([]byte(strings.Replace(text, "horizontal", "vertical", 1)), &layout); err != nil {
+		t.Fatal(err)
+	}
+	if _, got := layout.borders(); got != nil {
+		t.Errorf("changed a tab that the user arranged: %v", got)
+	}
+}
+
+// TestTabs uses the real Rex server and a session of its own.
+func TestTabs(t *testing.T) {
+	if _, err := exec.LookPath("rex"); err != nil || os.Getenv("ORCHESTRA_REX_TEST") == "" {
+		t.Skip("set ORCHESTRA_REX_TEST=1 to run this test against the Rex server")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	r := New("rex", fmt.Sprintf("orc-test-tabs-%d", os.Getpid()), 10*time.Second)
+	tab := runtime.Tab{Title: "Task 1: a\ttitle " + strings.Repeat("x", 200)}
+	for i := range 3 {
+		b, err := r.Start(ctx, runtime.StartSpec{Label: fmt.Sprint(i), Cwd: t.TempDir(), Argv: []string{"cat"}, Tab: tab})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			defer exec.Command("rex", "kill", b.SessionID).Run()
+		} else if b.WindowID != tab.Blocks[0].WindowID {
+			t.Errorf("block %d is in a different tab", i)
+		}
+		tab.Blocks = append([]domain.BlockRef{b}, tab.Blocks...)
+	}
+	out, err := r.run(ctx, "", "window", "ls", "-s", tab.Blocks[0].SessionID, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "Task 1: a title xxx") || strings.Count(string(out), "0.3333333") < 3 {
+		t.Errorf("the tab has no title, or the panes are not equal: %s", out)
+	}
+	// The latest pane is gone: the next one goes beside a pane that exists.
+	if err := r.Close(ctx, tab.Blocks[0]); err != nil {
+		t.Fatal(err)
+	}
+	b, err := r.Start(ctx, runtime.StartSpec{Label: "next", Cwd: t.TempDir(), Argv: []string{"cat"}, Tab: tab})
+	if err != nil || b.WindowID != tab.Blocks[1].WindowID {
+		t.Errorf("block %+v %v", b, err)
+	}
 }
