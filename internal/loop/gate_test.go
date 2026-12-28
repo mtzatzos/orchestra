@@ -72,8 +72,13 @@ func (e *env) in(f func() error) error {
 	e.Helper()
 	result := make(chan error, 1)
 	go func() { result <- f() }()
-	(<-e.loop.commands)(e.ctx)
-	return <-result
+	select {
+	case command := <-e.loop.commands:
+		command(e.ctx)
+		return <-result
+	case err := <-result: // refused before it became a command
+		return err
+	}
 }
 
 func (e *env) must(f func() error) {

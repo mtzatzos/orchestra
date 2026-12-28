@@ -217,3 +217,14 @@ const (
 	QuestionAnswered   QuestionState = "answered"
 	QuestionUnanswered QuestionState = "unanswered"
 )
+
+// Expansion is the list of work items that a for_each step will get.
+type Expansion struct {
+	Step string `json:"step"`
+	From string `json:"from"`
+	// Entries is the list of the user, or the one that the file gives.
+	Entries []Entry `json:"entries"`
+	Edited  bool    `json:"edited"`
+	// Error tells why the file gives no list.
+	Error string `json:"error,omitempty"`
+}

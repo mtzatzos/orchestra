@@ -153,6 +153,19 @@ func (s *Server) taskRoutes(handle func(string, func(*http.Request) (any, error)
 		}
 		return s.control.Ask(r.Context(), id, in.Body)
 	}))
+	handle("GET /api/items/{id}/expansion", withID(func(r *http.Request, id int64) (any, error) {
+		return s.control.Expansions(r.Context(), id)
+	}))
+	handle("PUT /api/items/{id}/expansion", withID(func(r *http.Request, id int64) (any, error) {
+		var in struct {
+			Step    string         `json:"step"`
+			Entries []domain.Entry `json:"entries"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, err
+		}
+		return ok, s.control.SaveExpansion(r.Context(), id, in.Step, in.Entries)
+	}))
 	handle("POST /api/items/{id}/approve", action(func(ctx context.Context, id int64) error { return s.control.Approve(ctx, id) }))
 	handle("POST /api/items/{id}/request-changes", withID(func(r *http.Request, id int64) (any, error) {
 		var in struct {

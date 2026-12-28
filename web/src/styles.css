@@ -136,6 +136,11 @@ header nav a[aria-current] { color: var(--text); background: var(--bg); font-wei
 .comment .actions button { font-size: 12px; padding: 2px 8px; }
 .comment .addressed { color: var(--good); }
 .comment .unchanged, .comment .outdated { color: var(--bad); }
+.entries { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.entries > button { align-self: start; }
+.entry { display: flex; gap: 2px; }
+.entry input { flex: 1; min-width: 0; }
+.entry button { padding: 2px 7px; }
 .quote { margin: 0; padding-left: 8px; border-left: 2px solid var(--line); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8em; overflow-y: auto; }
 .markdown { max-width: 720px; line-height: 1.6; overflow-wrap: anywhere; }
 .markdown > * + * { margin-top: 12px; }

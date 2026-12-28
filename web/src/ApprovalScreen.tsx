@@ -1,6 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
-import { api, type Comment, type ItemDetail, useArtifact, useArtifacts, useChanges, useComments, useItem, useQuestions, useTerminal } from "./api";
+import { api, type Comment, type Entry, type ItemDetail, useArtifact, useArtifacts, useChanges, useComments, useExpansions, useItem, useQuestions, useTerminal } from "./api";
 import { CommentCard, LineView, linesOfPatch, linesOfText, RenderedView } from "./FileView";
 import { stateLabel, stepOf } from "./ui";
 
@@ -101,13 +101,21 @@ function ArtifactPreview(props: { item: number; artifact: number; comments: Comm
 function Decision({ item, round, comments }: { item: ItemDetail; round: number; comments: Comment[] }) {
   const [comment, setComment] = useState("");
   const leave = () => (location.hash = `#/tasks/${item.task_id}`);
-  const approve = useMutation({ mutationFn: () => api.approve(item.id), onSuccess: leave });
+  const isOpen = item.state === "awaiting_approval";
+  const expansions = useExpansions(item.id, round);
+  const [lists, setLists] = useState<Record<string, Entry[]>>({}); // the lists that the user changed
+  const approve = useMutation({
+    mutationFn: async () => {
+      for (const [step, entries] of Object.entries(lists)) await api.saveExpansion(item.id, step, entries);
+      await api.approve(item.id);
+    },
+    onSuccess: leave,
+  });
   const request = useMutation({ mutationFn: () => api.requestChanges(item.id, comment), onSuccess: leave });
   const pending = approve.isPending || request.isPending;
   const error = approve.error ?? request.error;
   const drafts = comments.filter((c) => c.state === "draft");
   const earlier = comments.filter((c) => c.state !== "draft");
-  const isOpen = item.state === "awaiting_approval";
   return (
     <aside className="decision" aria-label="Decision">
       <div>
@@ -136,6 +144,16 @@ function Decision({ item, round, comments }: { item: ItemDetail; round: number; 
         </details>
       )}
       <Questions item={item} open={isOpen} />
+      {isOpen &&
+        expansions.data?.map((x) => (
+          <section key={x.step}>
+            <h3>
+              Work items of “{x.step}” ({(lists[x.step] ?? x.entries).length})
+            </h3>
+            {x.error && !lists[x.step] && <p className="error">{x.error}</p>}
+            <EntryList entries={lists[x.step] ?? x.entries} onChange={(entries) => setLists({ ...lists, [x.step]: entries })} />
+          </section>
+        ))}
       {isOpen && (
         <section>
           <h3>Your review</h3>
@@ -161,6 +179,41 @@ function Decision({ item, round, comments }: { item: ItemDetail; round: number; 
         </section>
       )}
     </aside>
+  );
+}
+
+/** The user can rename, move, remove and add the work items of the next step. */
+function EntryList({ entries, onChange }: { entries: Entry[]; onChange: (entries: Entry[]) => void }) {
+  const replace = (i: number, change: Partial<Entry>) => onChange(entries.map((e, j) => (j === i ? { ...e, ...change } : e)));
+  const move = (i: number, to: number) => {
+    const next = entries.filter((_, j) => j !== i);
+    next.splice(to, 0, entries[i]!);
+    onChange(next);
+  };
+  return (
+    <ol className="entries">
+      {entries.map((e, i) => (
+        <li key={i}>
+          <div className="entry">
+            <input aria-label={`Title of entry ${i + 1}`} value={e.title} onChange={(ev) => replace(i, { title: ev.target.value })} />
+            <button aria-label={`Move entry ${i + 1} up`} disabled={i === 0} onClick={() => move(i, i - 1)}>
+              ↑
+            </button>
+            <button aria-label={`Move entry ${i + 1} down`} disabled={i === entries.length - 1} onClick={() => move(i, i + 1)}>
+              ↓
+            </button>
+            <button aria-label={`Remove entry ${i + 1}`} onClick={() => onChange(entries.filter((_, j) => j !== i))}>
+              ×
+            </button>
+          </div>
+          <details>
+            <summary>Text</summary>
+            <textarea aria-label={`Text of entry ${i + 1}`} rows={5} value={e.body} onChange={(ev) => replace(i, { body: ev.target.value })} />
+          </details>
+        </li>
+      ))}
+      <button onClick={() => onChange([...entries, { title: "", body: "" }])}>Add a work item</button>
+    </ol>
   );
 }
 

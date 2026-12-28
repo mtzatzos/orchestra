@@ -189,3 +189,20 @@ func globs(patterns []string) []string {
 	}
 	return out
 }
+
+// ChangedSince lists the files that match a glob pattern and are new or
+// different since the tree base.
+func ChangedSince(ctx context.Context, dir, base, pattern string) ([]string, error) {
+	_, tree, err := Base(ctx, dir, []string{pattern})
+	if err != nil {
+		return nil, err
+	}
+	changed, err := changedFiles(ctx, dir, base, tree, globs([]string{pattern})...)
+	var out []string
+	for _, f := range changed {
+		if f.status != "deleted" && f.regular {
+			out = append(out, f.path)
+		}
+	}
+	return out, err
+}

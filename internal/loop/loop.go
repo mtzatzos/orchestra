@@ -425,6 +425,13 @@ func (l *Loop) reconcile(ctx context.Context, run domain.Run) error {
 // dispatch starts the agent of a run. It can be repeated for the same run. A
 // failure is stored in the run; the returned error is only for the loop itself.
 func (l *Loop) dispatch(ctx context.Context, run domain.Run) error {
+	item, err := l.store.Item(ctx, run.ItemID)
+	if err != nil {
+		return err
+	}
+	if item.Kind == domain.KindExpand {
+		return l.expand(ctx, run, item)
+	}
 	started := time.Now()
 	block, err := l.start(ctx, run)
 	if ctx.Err() != nil {

@@ -96,7 +96,7 @@ func (s *Store) CreateTask(ctx context.Context, n NewTask) (domain.Task, error) 
 			item := newItem{task: task, step: step, position: i, kind: domain.KindStep, priority: n.Priority, source: n.Source,
 				title: workflow.Render(step.Title, task, 0, domain.Entry{}), prompt: workflow.Render(step.Prompt, task, 0, domain.Entry{})}
 			if step.ForEach != nil {
-				item.kind, item.title, item.prompt = domain.KindExpand, step.ID, step.Prompt
+				item.kind, item.title, item.prompt = domain.KindExpand, "Split "+step.ForEach.From, step.Prompt
 			}
 			if err := t.addItem(item); err != nil {
 				return err
@@ -200,6 +200,17 @@ func (s *Store) TaskItems(ctx context.Context, taskID int64) ([]domain.Item, err
 // TaskEvents lists the timeline of all the items of a task, oldest first.
 func (s *Store) TaskEvents(ctx context.Context, taskID int64) ([]domain.Event, error) {
 	return s.events(ctx, `work_item_id IN (SELECT id FROM work_items WHERE task_id = ? AND kind <> 'conductor')`, taskID)
+}
+
+// TaskBase gives the tree of the worktree before the first step of a task. It
+// is empty if no step started.
+func (s *Store) TaskBase(ctx context.Context, taskID int64) (tree string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT r.base_tree FROM runs r JOIN work_items i ON i.id = r.work_item_id
+		WHERE i.task_id = ? AND r.base_tree <> '' ORDER BY r.id LIMIT 1`, taskID).Scan(&tree)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return tree, err
 }
 
 // TaskBlocks lists the blocks of a task for one kind of item, latest first.

@@ -60,6 +60,9 @@ func (l *Loop) Approve(ctx context.Context, itemID int64) error {
 		if err := l.noOpenQuestion(ctx, itemID); err != nil {
 			return err
 		}
+		if err := l.fixExpansions(ctx, item); err != nil {
+			return err
+		}
 		if err := l.store.MoveRun(ctx, item.Run.ID, store.Move{To: domain.RunSucceeded}); err != nil {
 			return err
 		}

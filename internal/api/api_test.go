@@ -37,6 +37,10 @@ func (f *fakeControl) RequestChanges(context.Context, int64, string) error { ret
 func (f *fakeControl) Ask(_ context.Context, id int64, body string) (domain.Question, error) {
 	return domain.Question{ItemID: id, Body: body, State: domain.QuestionOpen}, nil
 }
+func (f *fakeControl) Expansions(context.Context, int64) ([]domain.Expansion, error) { return nil, nil }
+func (f *fakeControl) SaveExpansion(context.Context, int64, string, []domain.Entry) error {
+	return nil
+}
 func (f *fakeControl) CancelTask(context.Context, int64) error { return nil }
 func (f *fakeControl) RetryTask(context.Context, int64) error  { return nil }
 func (f *fakeControl) CleanUp(context.Context, int64) error    { return nil }

@@ -29,6 +29,8 @@ type Controller interface {
 	Retry(ctx context.Context, itemID int64, model string) error
 	Approve(ctx context.Context, itemID int64) error
 	RequestChanges(ctx context.Context, itemID int64, note string) error
+	Expansions(ctx context.Context, itemID int64) ([]domain.Expansion, error)
+	SaveExpansion(ctx context.Context, itemID int64, step string, entries []domain.Entry) error
 	Ask(ctx context.Context, itemID int64, body string) (domain.Question, error)
 	CancelTask(ctx context.Context, taskID int64) error
 	RetryTask(ctx context.Context, taskID int64) error

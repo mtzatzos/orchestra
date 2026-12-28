@@ -137,6 +137,20 @@ export interface NewComment {
   body: string;
 }
 
+export interface Entry {
+  title: string;
+  body: string;
+}
+
+/** The work items that a for_each step gets after the approval. */
+export interface Expansion {
+  step: string;
+  from: string;
+  entries: Entry[];
+  edited: boolean;
+  error?: string;
+}
+
 export interface Question {
   id: number;
   work_item_id: number;
@@ -209,6 +223,7 @@ export const api = {
   editComment: (id: number, body: string) => call<Comment>("PATCH", `/comments/${id}`, { body }),
   resolveComment: (id: number) => call<Comment>("PATCH", `/comments/${id}`, { state: "resolved" }),
   deleteComment: (id: number) => call("DELETE", `/comments/${id}`),
+  saveExpansion: (id: number, step: string, entries: Entry[]) => call("PUT", `/items/${id}/expansion`, { step, entries }),
   ask: (id: number, body: string) => call<Question>("POST", `/items/${id}/questions`, { body }),
   addTask: (task: NewTask) => call<Task>("POST", "/tasks", { ...task, source: "ui" }),
   taskAction: (id: number, action: "cancel" | "retry" | "cleanup") => call("POST", `/tasks/${id}/${action}`),
@@ -267,6 +282,12 @@ export const useChanges = (id: number, round: number) =>
 
 export const useComments = (id: number) =>
   useQuery({ queryKey: [...keys.round(id), "comments"], queryFn: () => call<Comment[]>("GET", `/items/${id}/comments`) });
+export const useExpansions = (id: number, round: number) =>
+  useQuery({
+    queryKey: [...keys.round(id), "expansion", round],
+    queryFn: () => call<Expansion[]>("GET", `/items/${id}/expansion`),
+    refetchOnWindowFocus: false, // the form keeps the changes of the user
+  });
 export const useQuestions = (id: number) =>
   useQuery({ queryKey: [...keys.round(id), "questions"], queryFn: () => call<Question[]>("GET", `/items/${id}/questions`) });
 
