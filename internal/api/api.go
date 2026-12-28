@@ -90,6 +90,9 @@ func (s *Server) announce(c store.Change) {
 		slog.Error("cannot announce a change", "item", c.ItemID, "error", err)
 		return
 	}
+	if item.Kind == domain.KindConductor {
+		return // only its decision is of interest, in the timeline of its target
+	}
 	name := "item.updated"
 	if c.Created {
 		name = "item.created"

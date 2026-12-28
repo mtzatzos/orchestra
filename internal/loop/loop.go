@@ -2,7 +2,8 @@
 // changes of runs: it applies signals and commands when they arrive, and on
 // each tick it reconciles the database with the runtime.
 //
-// loop.go controls the runs, and gate.go the decisions at the end of a round.
+// loop.go controls the runs, gate.go the decisions at the end of a round, and
+// conductor.go the decisions that an agent makes instead of the user.
 package loop
 
 import (
@@ -128,18 +129,22 @@ func (l *Loop) Reply(ctx context.Context, itemID int64, reply domain.Reply) erro
 				return domain.Errorf(domain.Conflict, "work item %d does not wait for input; its state is %s", itemID, item.State)
 			}
 		}
-		// The signals of the agent change the state, not the reply itself.
-		run := *item.Run
-		if len(reply.Keys) > 0 {
-			err = l.runtime.Press(ctx, *run.Block, reply.Keys...)
-		} else if err = l.dismissDialog(ctx, run); err == nil {
-			err = l.runtime.Say(ctx, *run.Block, reply.Text)
-		}
-		if err != nil {
-			return err
-		}
-		return l.store.AddRunEvent(ctx, run, "reply", map[string]any{"text": reply.Text, "keys": reply.Keys})
+		return l.reply(ctx, *item.Run, reply)
 	})
+}
+
+// reply types an answer. The signals of the agent change the state of the run,
+// not the reply itself.
+func (l *Loop) reply(ctx context.Context, run domain.Run, reply domain.Reply) (err error) {
+	if len(reply.Keys) > 0 {
+		err = l.runtime.Press(ctx, *run.Block, reply.Keys...)
+	} else if err = l.dismissDialog(ctx, run); err == nil {
+		err = l.runtime.Say(ctx, *run.Block, reply.Text)
+	}
+	if err != nil {
+		return err
+	}
+	return l.store.AddRunEvent(ctx, run, "reply", map[string]any{"text": reply.Text, "keys": reply.Keys})
 }
 
 // dismissDialog brings the agent to its prompt. Text that arrives in an open
@@ -246,7 +251,7 @@ func (l *Loop) cancel(ctx context.Context, item domain.Item) (err error) {
 		return err
 	}
 	l.Wake() // a slot is free
-	return nil
+	return l.dropConsultations(ctx, item.ID)
 }
 
 // Retry puts a failed or cancelled item back in the queue. An empty model
@@ -380,8 +385,11 @@ func (l *Loop) reconcileAndDispatch(ctx context.Context) error {
 }
 
 func (l *Loop) reconcile(ctx context.Context, run domain.Run) error {
-	if run.State.AtGate() {
+	switch run.State {
+	case domain.RunAwaitingApproval:
 		return l.reconcileGate(ctx, run)
+	case domain.RunInReview:
+		return l.consult(ctx, run.ItemID)
 	}
 	// Dispatch is synchronous. Thus a run that is still in "starting" here was
 	// interrupted when orc stopped.
@@ -395,9 +403,16 @@ func (l *Loop) reconcile(ctx context.Context, run domain.Run) error {
 		}
 		return l.store.MoveRun(ctx, run.ID, store.Move{To: domain.RunRunning, Block: block, At: run.StartedAt})
 	}
+	item, err := l.store.Item(ctx, run.ItemID)
+	if err != nil {
+		return err
+	}
 	status, err := l.runtime.Status(ctx, *run.Block)
 	if err != nil {
 		return err
+	}
+	if item.Kind == domain.KindConductor {
+		return l.reconcileConductor(ctx, item, status)
 	}
 	if !status.Alive {
 		return l.finish(ctx, run, "agent exited without a result")
@@ -412,9 +427,11 @@ func (l *Loop) reconcile(ctx context.Context, run domain.Run) error {
 			return err
 		}
 	}
-	item, err := l.store.Item(ctx, run.ItemID)
-	if err != nil {
+	if item, err = l.store.Item(ctx, run.ItemID); err != nil {
 		return err
+	}
+	if item.State == domain.ItemNeedsInput {
+		return l.consult(ctx, item.ID)
 	}
 	if r := *item.Run; r.State == domain.RunRunning && time.Since(r.LastActivityAt) > l.cfg.IdleTimeout {
 		return l.store.MarkStalled(ctx, r)
@@ -429,11 +446,15 @@ func (l *Loop) dispatch(ctx context.Context, run domain.Run) error {
 	if err != nil {
 		return err
 	}
-	if item.Kind == domain.KindExpand {
+	start := l.start
+	switch item.Kind {
+	case domain.KindExpand:
 		return l.expand(ctx, run, item)
+	case domain.KindConductor:
+		start = l.startConductor
 	}
 	started := time.Now()
-	block, err := l.start(ctx, run)
+	block, err := start(ctx, run)
 	if ctx.Err() != nil {
 		return ctx.Err() // orc stops: the run stays in "starting" and is recovered
 	}
@@ -517,6 +538,13 @@ func (l *Loop) receive(ctx context.Context, s domain.Signal) error {
 	}
 	for _, run := range runs {
 		if run.Block != nil && run.Block.BlockID == s.BlockID {
+			item, err := l.store.Item(ctx, run.ItemID)
+			if err != nil {
+				return err
+			}
+			if item.Kind == domain.KindConductor {
+				return l.applyToConductor(ctx, item, s)
+			}
 			return l.apply(ctx, run, s)
 		}
 	}
@@ -580,10 +608,7 @@ func (l *Loop) finish(ctx context.Context, run domain.Run, reason string) error 
 	move := store.Move{Result: result, Commits: l.countCommits(ctx, item)}
 	switch {
 	case result != nil && result.Status == "success":
-		move.To, err = l.gate(ctx, item)
-		if err != nil {
-			return err
-		}
+		move.To = gate(item)
 		move.Snapshot, move.Detail = l.snapshot(ctx, item)
 	case result != nil:
 		move.To, move.Error = domain.RunFailed, result.Summary

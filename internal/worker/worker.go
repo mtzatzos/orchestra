@@ -17,4 +17,8 @@ type LaunchOptions struct {
 	Message        string // the first message to the agent
 	PermissionMode string
 	Model          string // empty: the default of the program
+	// Conductor is true for an agent that only makes a decision. It can read
+	// everything, and it can write only the files that orc reads the decision
+	// from. It never asks for a permission. PermissionMode has no effect.
+	Conductor bool
 }

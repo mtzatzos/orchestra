@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft v0.1: design only, nothing here is implemented |
+| Status | v0.2: stages W0 to W4 are implemented; W5 is not. Section 18 lists the decisions and the differences from this design |
 | Date | 2026-12-28 |
 | Builds on | [SPEC.md](SPEC.md) v0.2 (the implemented MVP) and [docs/spike.md](docs/spike.md) |
 | Whiteboard | https://claude.ai/artifact/7mCdMtyWWxUxqQfPXzKpxP |
@@ -680,3 +680,58 @@ The whiteboard sketch of the Rex tab shows three implement panes working at the 
 - [docs/spike.md](docs/spike.md): Rex and Claude Code behaviour that this design relies on
 - OpenSpec: https://github.com/Fission-AI/OpenSpec
 - Rex shell scripting (`rex run`, `rex split`): https://www.superlogical.com/rex/docs/automate/shell-scripting
+
+## 18. As built
+
+This section is newer than the other sections. If they do not agree, this section is correct.
+
+### 18.1 Decisions on the open questions
+
+| # | Decision |
+|---|---|
+| Q1 | Yes. A plain item is a task with the built-in workflow `single` |
+| Q2 | Keep all panes until the user cleans up the task (`orc task cleanup`) |
+| Q3 | A separate tab "Task N: conductor". The decisions are also in the timeline |
+| Q4 | Not decided. `parallel` accepts only 1 |
+| Q5 | No. A workflow sets `conductor.answers_questions: true` to permit it |
+| Q6 | Yes, as an explicit action: it closes the terminals and removes the worktree. The branch stays |
+| Q7 | Yes |
+
+Two more decisions of the user:
+
+- **Slots.** An agent at a gate does not occupy a slot of `max_concurrency`. Thus, after a request for changes, the number of agents can be more than the limit for a short time. An agent that waits for an answer of the conductor lends its slot to the conductor.
+- **Retry.** The new agent starts in the worktree as it is. Its prompt says that an earlier attempt ended, and with which error.
+
+### 18.2 Rounds and gates
+
+- The runs also have the states `awaiting_approval` and `in_review`.
+- A round ends only when the turn of the agent ends. A result file during a turn does not end the round, because the agent can still change files that the next step uses.
+- The code change of a round is the difference between two git trees and includes files that are not committed. An agent does not have to commit. The table `changes` stores it with each round.
+- If files change after a round ended (for example because the agent did not obey, or because the user talked to it in Rex), `orc` makes a new round. Thus the user always approves what is in the worktree.
+- `Approve` and `Request changes` are refused while a question to the agent is open. An agent that does not start to answer in 60 seconds gives the state `unanswered`.
+- If the agent is gone when the user requests changes, a new agent starts in the same run and gets the prompt and the review.
+- A cancelled item blocks the later steps, as a failed one does. A retry of it, or of the task, continues the task.
+
+### 18.3 Dynamic splitting
+
+- A `for_each` step starts as one item of the kind `expand`. It uses no agent. It makes the work items, or fails with a message; then the user can correct the file and retry it.
+- If more than one file matches `from`, the files that this task changed count.
+- The list is stored in `tasks.expansions_json`, together with the round that it belongs to. A new round drops a list that the user edited.
+- An empty list is permitted. Then the step is complete.
+
+### 18.4 Conductor
+
+- A decision is a work item of the kind `conductor`. The lists of work items do not show it.
+- The conductor has only the tools Read, Glob, Grep and Write, and it can write only in `.orchestra/conductor/`. It cannot run commands, thus it gets the code change as a file.
+- `max_revisions` counts all the revisions that the conductor requested for an item.
+- The user decides if there is no usable decision, if the conductor cannot start, shows a dialog, or does not decide in 10 minutes. The conductor answers 5 questions in one round at most.
+- A decision that arrives after its item changed has no effect.
+
+### 18.5 Interfaces
+
+- `runtime.StartSpec` has a `Tab` with a title and the known blocks of the tab. The adapter selects the block to split, and gives all the panes the same width.
+- `worker.LaunchOptions` also has `Message` and `Conductor`. The files in `.orchestra/` belong to the package `mailbox`.
+- More API routes: `POST /api/tasks/{id}/retry`, `POST /api/tasks/{id}/cleanup`, `GET /api/tasks/{id}/events`. More commands: `orc task retry`, `orc task cleanup`.
+- An unknown model name does not make the start fail. The agent starts, its first turn ends with an error, and the item goes to `needs_input` with the message.
+- Migration 002 first makes a copy of the database: `orc.db.v1.bak`.
+- OpenSpec needs no `command` field: the agent starts its skills from the prompt file. The project must permit the skill and the `openspec` commands in `.claude/settings.json`, or the agent asks for permission.

@@ -84,9 +84,6 @@ func (l *Loop) reconcileGate(ctx context.Context, run domain.Run) error {
 // applyAtGate handles a signal of an agent whose round ended. It answers a
 // question, or the user talks to it in the Rex app.
 func (l *Loop) applyAtGate(ctx context.Context, run domain.Run, s domain.Signal) error {
-	if run.State != domain.RunAwaitingApproval {
-		return nil
-	}
 	q, err := l.store.OpenQuestion(ctx, run.ItemID)
 	if err != nil {
 		return err
@@ -124,7 +121,7 @@ func (l *Loop) applyAtGate(ctx context.Context, run domain.Run, s domain.Signal)
 }
 
 // refresh makes a new round if the files are not those of the last round, so
-// that the user approves what is really in the worktree.
+// that the decision is about what is really in the worktree.
 func (l *Loop) refresh(ctx context.Context, run domain.Run, why string) error {
 	item, err := l.store.Item(ctx, run.ItemID)
 	if err != nil {
@@ -145,6 +142,6 @@ func (l *Loop) refresh(ctx context.Context, run domain.Run, why string) error {
 	if review.SameRound(review.Round{Artifacts: artifacts, Changes: changes}, review.Round{Artifacts: snap.Artifacts, Changes: snap.Changes}) {
 		return nil
 	}
-	return l.store.MoveRun(ctx, run.ID, store.Move{To: domain.RunAwaitingApproval, NextRound: true, Snapshot: snap,
+	return l.store.MoveRun(ctx, run.ID, store.Move{To: run.State, NextRound: true, Snapshot: snap,
 		Commits: l.countCommits(ctx, item), Detail: why + ". Thus this is a new round."})
 }

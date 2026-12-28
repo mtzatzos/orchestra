@@ -165,7 +165,8 @@ function Runs({ runs }: { runs: Run[] }) {
 }
 
 function describe({ payload }: TimelineEvent): string {
-  const { text, keys, summary, error, detail } = payload;
+  const { text, keys, summary, error, detail, decision, reason } = payload;
+  if (decision) return [`${String(decision).replaceAll("_", " ")}.`, reason, text].filter(Boolean).join(" ");
   if (text) return String(text);
   if (Array.isArray(keys) && keys.length > 0) return `keys: ${keys.join(", ")}`;
   return String(error ?? summary ?? detail ?? "");

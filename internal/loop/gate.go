@@ -16,11 +16,14 @@ import (
 )
 
 // gate gives the state after a successful round.
-func (l *Loop) gate(_ context.Context, item domain.Item) (domain.RunState, error) {
-	if item.Gate == domain.GateHuman {
-		return domain.RunAwaitingApproval, nil
+func gate(item domain.Item) domain.RunState {
+	switch item.Gate {
+	case domain.GateHuman:
+		return domain.RunAwaitingApproval
+	case domain.GateConductor:
+		return domain.RunInReview
 	}
-	return domain.RunSucceeded, nil
+	return domain.RunSucceeded
 }
 
 // snapshot records what the agent produced since the start of the step. A
@@ -93,7 +96,7 @@ func (l *Loop) RequestChanges(ctx context.Context, itemID int64, note string) er
 		if len(comments) == 0 {
 			return domain.Errorf(domain.Invalid, "write a comment first, so that the agent knows what to change")
 		}
-		if err := l.review(ctx, item, comments); err != nil {
+		if err := l.review(ctx, item, comments, nil); err != nil {
 			return err
 		}
 		l.journal(*item.Run, "The user requested changes to step %s, round %d (%d comments)", item.StepID, item.Run.Round, len(comments))
@@ -103,8 +106,9 @@ func (l *Loop) RequestChanges(ctx context.Context, itemID int64, note string) er
 
 // review delivers comments to the agent of a round and starts the next round.
 // If orc stops before the state is stored, the item still waits at its gate
-// with the comments, and the review can be sent again.
-func (l *Loop) review(ctx context.Context, item domain.Item, comments []domain.Comment) error {
+// with the comments, and the review can be sent again. decision is nil if the
+// user sends the review.
+func (l *Loop) review(ctx context.Context, item domain.Item, comments []domain.Comment, decision *domain.Decision) error {
 	message, err := mailbox.Review(item.Run.Worktree, item.Run.Round, comments)
 	if err != nil {
 		return err
@@ -114,7 +118,7 @@ func (l *Loop) review(ctx context.Context, item domain.Item, comments []domain.C
 	if err != nil {
 		return err
 	}
-	return l.store.SendReview(ctx, item.Run.ID, comments, store.Move{To: domain.RunRunning, Block: block, At: at})
+	return l.store.SendReview(ctx, item.Run.ID, comments, store.Move{To: domain.RunRunning, Block: block, At: at, Decision: decision})
 }
 
 // tell sends a message to the agent of a round that ended. If the agent is

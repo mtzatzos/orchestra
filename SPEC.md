@@ -4,6 +4,7 @@
 |---|---|
 | Status | v0.2: MVP implemented, corrected with the results of the spike ([docs/spike.md](docs/spike.md)) |
 | Date | 2026-12-28 |
+| Later changes | [SPEC-workflows.md](SPEC-workflows.md) adds tasks, workflows and gates. It replaces the parts about worktrees, item states and the database here |
 | Binary / CLI | `orc` |
 
 ## 1. Summary

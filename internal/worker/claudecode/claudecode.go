@@ -25,6 +25,12 @@ func (Worker) PermissionModes() []string {
 // settings of the user can contain a default mode that does not ask.
 func (w Worker) Command(o worker.LaunchOptions) []string {
 	argv := []string{w.bin, "--permission-mode", o.PermissionMode, "--allowedTools=" + edits(mailbox.Writable)}
+	if o.Conductor {
+		// "dontAsk" refuses what is not permitted, but it lets some shell
+		// commands pass. Thus the other tools must not exist at all.
+		argv = []string{w.bin, "--permission-mode", "dontAsk", "--strict-mcp-config", "--tools=Read,Glob,Grep,Write",
+			"--allowedTools=Read,Glob,Grep," + edits(mailbox.Decidable)}
+	}
 	if o.Model != "" {
 		argv = append(argv, "--model", o.Model)
 	}

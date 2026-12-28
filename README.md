@@ -2,7 +2,9 @@
 
 `orc` runs Claude Code agents in [Rex](https://www.superlogical.com/rex) terminals. You create work items in the browser or on the command line. `orc` starts one agent for each item in its own git worktree, tracks its state, and shows you which agents need an answer.
 
-`orc` is one binary with one SQLite file. See [SPEC.md](SPEC.md) for the design and [docs/spike.md](docs/spike.md) for the facts about Rex and Claude Code that it uses.
+`orc` is one binary with one SQLite file. See [SPEC.md](SPEC.md) and [SPEC-workflows.md](SPEC-workflows.md) for the design, and [docs/spike.md](docs/spike.md) for the facts about Rex and Claude Code that it uses.
+
+A **workflow** splits one task into steps. Each step has its own agent and model, and between the steps you or a conductor agent can review the work.
 
 ## Install
 
@@ -39,9 +41,55 @@ Text in reply to a dialog dismisses the dialog first. Thus text refuses a permis
 
 ## Results
 
-A finished item shows a summary, a branch `orc/<id>-<title>` and the number of commits. `orc` does not push, merge or delete anything. The worktrees stay in `~/.orchestra/worktrees`, and the Rex blocks stay open.
+A finished item shows a summary, a branch `orc/task-<id>-<title>` and the number of commits. `orc` does not push or merge. The worktrees stay in `~/.orchestra/worktrees`, and the Rex blocks stay open, until you use `orc task cleanup <task id>`. The branch always stays.
 
 You can stop `orc serve` at any time. The agents continue in Rex, and `orc` finds them again at the next start.
+
+## Workflows
+
+A workflow is a YAML file in `.orchestra/workflows/` of a repository, or in `~/.orchestra/workflows/` for all the repositories. This example plans a change, makes one work item for each section of the plan, and lets a conductor review each one:
+
+```yaml
+name: planned
+description: Plan first, then build each part
+input:
+  idea: { type: text, label: Idea, required: true }
+defaults: { model: sonnet, permission_mode: acceptEdits }
+conductor: { model: opus, max_revisions: 2 }
+steps:
+  - id: plan
+    model: opus
+    prompt: |
+      Write docs/plan.md for this idea, with a "## ..." section for each part: {{input.idea}}
+    outputs: ["docs/plan.md"]
+    gate: human              # you approve, comment or ask
+  - id: build
+    title: "{{item.title}}"
+    needs: [plan]
+    for_each: { from: "docs/plan.md", split: markdown_sections, level: 2 }
+    prompt: "Build only this part: {{item.title}}\n\n{{item.body}}"
+    gate: conductor          # an agent approves, requests changes or asks you
+    criteria: The part is complete and has tests.
+```
+
+```sh
+orc workflow validate .orchestra/workflows/planned.yaml
+orc task new -w planned "Dark mode" --input idea="Add a dark mode"
+orc task show 1
+```
+
+All the steps of a task work in one worktree, one after the other. In Rex, a task has one tab with a pane for each step. See [SPEC-workflows.md](SPEC-workflows.md), section 5, for all the fields and an example with OpenSpec.
+
+When an item is in **Needs approval**, open it in the browser. There you can read the files, see what changed, comment on lines, ask the agent, and change the list of the next work items. The command line has the short form:
+
+```sh
+orc artifacts 3
+orc ask 3 "Why did you select this library?"
+orc request-changes 3 -m "Use the standard library"
+orc approve 3
+```
+
+After a failure, `orc retry 3 --model opus` starts a new agent, which continues in the same files.
 
 ## Configuration
 
@@ -52,6 +100,17 @@ addr            = "127.0.0.1:7433"
 tick_interval   = "5s"
 max_concurrency = 2
 idle_timeout    = "30m"
+default_model   = ""                 # empty: the default of Claude Code
+
+[workflows]
+dir = "~/.orchestra/workflows"
+
+[conductor]
+model         = ""                   # if the workflow names none
+max_revisions = 2                    # then you must decide
+
+[artifacts]
+max_file_size = "1MB"                # larger files have no preview
 
 [rex]
 bin             = "rex"

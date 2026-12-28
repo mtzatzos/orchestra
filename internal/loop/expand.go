@@ -26,7 +26,7 @@ func (l *Loop) Expansions(ctx context.Context, itemID int64) ([]domain.Expansion
 		return nil, err
 	}
 	out := []domain.Expansion{}
-	if item.State != domain.ItemAwaitingApproval {
+	if item.Run == nil || !item.Run.State.AtGate() {
 		return out, nil
 	}
 	for _, step := range task.Workflow.Steps {

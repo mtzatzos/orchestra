@@ -32,6 +32,9 @@ var (
 // Writable lists the files that the agent of a step can write without a permission.
 var Writable = []string{"/" + resultFile, "/" + dirName + "/answers/**"}
 
+// Decidable lists the files that the conductor can write.
+var Decidable = []string{"/" + dirName + "/conductor/**"}
+
 const footer = `
 
 ## How to finish

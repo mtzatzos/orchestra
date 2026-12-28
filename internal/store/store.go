@@ -295,7 +295,7 @@ const runColumns = `r.id, r.work_item_id, r.attempt, r.round, r.model, r.state, 
 	r.started_at, r.turn_started_at, r.last_activity_at, r.finished_at`
 
 const itemQuery = `SELECT i.id, i.task_id, t.title, i.step_id, i.kind, i.position, i.model, i.gate, i.criteria, i.project_id, p.name, i.title, i.prompt, i.state, i.priority, i.permission_mode, i.source,
-	i.created_at, i.updated_at FROM work_items i JOIN tasks t ON t.id = i.task_id JOIN projects p ON p.id = i.project_id`
+	i.created_at, i.updated_at, i.target_id, i.target_round, i.target_asked_at FROM work_items i JOIN tasks t ON t.id = i.task_id JOIN projects p ON p.id = i.project_id`
 
 // Items lists the work items of the user, newest first. Empty filters match all
 // items. The items of the conductor are not included, nor the splits that ended.
@@ -400,18 +400,21 @@ func (s *Store) LiveRuns(ctx context.Context) ([]domain.Run, error) {
 	return queryAll(ctx, s.db, scanRun, `SELECT `+runColumns+` FROM runs r WHERE r.state IN `+liveStates+` ORDER BY r.id`)
 }
 
-// BusySlots counts the runs that occupy a slot.
+// BusySlots counts the runs that occupy a slot. An agent that waits for an
+// answer of the conductor lends its slot to the conductor.
 func (s *Store) BusySlots(ctx context.Context) (n int, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM runs WHERE state IN `+activeStates).Scan(&n)
+	err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM runs r WHERE r.state IN `+activeStates+` AND NOT (r.state = 'needs_input'
+		AND EXISTS (SELECT 1 FROM work_items c WHERE c.target_id = r.work_item_id AND c.state IN ('queued','running','needs_input')))`).Scan(&n)
 	return n, err
 }
 
-// claimNext selects the queued item to start next: high priority first, then
-// the oldest task. The items of a task share a worktree, thus a task has only
-// one live item at a time.
-const claimNext = `SELECT i.id, i.model FROM work_items i WHERE i.state = 'queued' AND NOT EXISTS (
-		SELECT 1 FROM work_items o WHERE o.task_id = i.task_id AND o.state IN ('running','needs_input','awaiting_approval','in_review'))
-	ORDER BY i.priority DESC, i.task_id, i.position, i.id LIMIT 1`
+// claimNext selects the queued item to start next: the conductor first, because
+// an agent waits for it, then high priority, then the oldest task. The items of
+// a task share a worktree, thus a task has only one live item at a time. The
+// conductor changes no files and can work beside it.
+const claimNext = `SELECT i.id, i.model FROM work_items i WHERE i.state = 'queued' AND (i.kind = 'conductor' OR NOT EXISTS (
+		SELECT 1 FROM work_items o WHERE o.task_id = i.task_id AND o.kind <> 'conductor' AND o.state IN ('running','needs_input','awaiting_approval','in_review')))
+	ORDER BY i.kind = 'conductor' DESC, i.priority DESC, i.task_id, i.position, i.id LIMIT 1`
 
 // Claim starts a run for up to n queued items.
 func (s *Store) Claim(ctx context.Context, n int) ([]domain.Run, error) {
@@ -486,6 +489,8 @@ type Move struct {
 	Snapshot *domain.Snapshot
 	// NextRound starts a new round.
 	NextRound bool
+	// Decision is the decision of the conductor that caused the move.
+	Decision *domain.Decision
 }
 
 // MoveRun changes the state of a run and of its item, and writes the event.
@@ -499,8 +504,8 @@ func (t *tx) moveRun(id int64, m Move) error {
 		return err
 	}
 	// A run that needs input can change only what it waits for.
-	// A new round can also start while the last one waits for approval.
-	sameState := run.State == m.To && (m.To == domain.RunNeedsInput || m.To == domain.RunAwaitingApproval && m.NextRound)
+	// A new round can also start while the last one waits for a decision.
+	sameState := run.State == m.To && (m.To == domain.RunNeedsInput || m.To.AtGate() && m.NextRound)
 	if !sameState {
 		if err := domain.CheckRunMove(run.State, m.To); err != nil {
 			return err
@@ -513,6 +518,11 @@ func (t *tx) moveRun(id int64, m Move) error {
 	}
 	if m.At.IsZero() {
 		m.At = t.now
+	}
+	if m.Decision != nil {
+		if err := t.addDecision(run, *m.Decision); err != nil {
+			return err
+		}
 	}
 	if run.State == domain.RunAwaitingApproval && m.To != domain.RunAwaitingApproval {
 		if err := t.closeQuestion(run.ItemID, domain.QuestionUnanswered, ""); err != nil {
@@ -643,8 +653,17 @@ func queryAll[T any](ctx context.Context, q querier, scan func(scanner) (T, erro
 }
 
 func scanItem(r scanner) (i domain.Item, err error) {
+	var target sql.NullInt64
+	var round int
+	var asked string
 	err = r.Scan(&i.ID, &i.TaskID, &i.TaskTitle, &i.StepID, &i.Kind, &i.Position, &i.Model, &i.Gate, &i.Criteria, &i.ProjectID, &i.Project, &i.Title, &i.Prompt, &i.State, &i.Priority, &i.PermissionMode, &i.Source,
-		timeInto{&i.CreatedAt}, timeInto{&i.UpdatedAt})
+		timeInto{&i.CreatedAt}, timeInto{&i.UpdatedAt}, &target, &round, &asked)
+	if err == nil && target.Valid {
+		i.Target = &domain.Target{ItemID: target.Int64, Round: round}
+		if asked != "" {
+			i.Target.AskedAt, err = time.Parse(timeFormat, asked)
+		}
+	}
 	return i, err
 }
 

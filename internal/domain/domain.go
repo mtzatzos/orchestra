@@ -133,13 +133,15 @@ type Project struct {
 
 // Item is one instance of a step, for one agent.
 type Item struct {
-	ID             int64     `json:"id"`
-	TaskID         int64     `json:"task_id"`
-	TaskTitle      string    `json:"task_title"`
-	StepID         string    `json:"step_id"`
-	Kind           ItemKind  `json:"kind"`
-	Position       int       `json:"position"` // order of the step in the task
-	Model          string    `json:"model"`    // empty: the default of the worker
+	ID        int64    `json:"id"`
+	TaskID    int64    `json:"task_id"`
+	TaskTitle string   `json:"task_title"`
+	StepID    string   `json:"step_id"`
+	Kind      ItemKind `json:"kind"`
+	Position  int      `json:"position"` // order of the step in the task
+	Model     string   `json:"model"`    // empty: the default of the worker
+	// Target is what a conductor item decides about. It is nil for other items.
+	Target         *Target   `json:"target,omitempty"`
 	Gate           Gate      `json:"gate"`
 	Criteria       string    `json:"criteria"`
 	ProjectID      int64     `json:"project_id"`

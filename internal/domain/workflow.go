@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Workflow describes how a task is split into steps. In a task it is a
 // snapshot with all the defaults filled in.
@@ -227,4 +230,73 @@ type Expansion struct {
 	Edited  bool    `json:"edited"`
 	// Error tells why the file gives no list.
 	Error string `json:"error,omitempty"`
+}
+
+// Target identifies one thing that the conductor must decide: a finished round
+// of an item, or a question of its agent.
+type Target struct {
+	ItemID int64 `json:"work_item_id"`
+	Round  int   `json:"round"`
+	// AskedAt is the time of the question. It is zero for a finished round.
+	AskedAt time.Time `json:"asked_at"`
+}
+
+// TargetOf gives what the conductor can decide about an item at this moment.
+func TargetOf(item Item) *Target {
+	switch {
+	case item.Run == nil:
+	case item.Run.State == RunInReview:
+		return &Target{ItemID: item.ID, Round: item.Run.Round}
+	case item.Run.State == RunNeedsInput && item.Run.InputKind != InputPermission:
+		return &Target{ItemID: item.ID, Round: item.Run.Round, AskedAt: item.Run.LastActivityAt}
+	}
+	return nil
+}
+
+// IsQuestion reports whether an agent waits for an answer.
+func (t Target) IsQuestion() bool { return !t.AskedAt.IsZero() }
+
+// Same reports whether two targets are the same decision.
+func (t Target) Same(o *Target) bool {
+	return o != nil && t.ItemID == o.ItemID && t.Round == o.Round && t.AskedAt.Equal(o.AskedAt)
+}
+
+// Verdict is the kind of a decision of the conductor.
+type Verdict string
+
+const (
+	VerdictApprove Verdict = "approve"
+	VerdictRevise  Verdict = "revise"
+	VerdictReply   Verdict = "reply"
+	VerdictAskUser Verdict = "ask_user"
+)
+
+// Decision is what the conductor wrote about a target.
+type Decision struct {
+	Verdict  Verdict `json:"decision"`
+	Feedback string  `json:"feedback,omitempty"` // for revise
+	Answer   string  `json:"answer,omitempty"`   // for reply
+	Question string  `json:"question,omitempty"` // for ask_user
+	Reason   string  `json:"reason,omitempty"`
+}
+
+// Check returns an error if the decision cannot be applied to a target.
+func (d Decision) Check(t Target) error {
+	need := func(name, text string) error {
+		if strings.TrimSpace(text) == "" {
+			return Errorf(Invalid, "the decision %q has no %s", d.Verdict, name)
+		}
+		return nil
+	}
+	switch {
+	case d.Verdict == VerdictAskUser:
+		return need("question", d.Question)
+	case d.Verdict == VerdictApprove && !t.IsQuestion():
+		return nil
+	case d.Verdict == VerdictRevise && !t.IsQuestion():
+		return need("feedback", d.Feedback)
+	case d.Verdict == VerdictReply && t.IsQuestion():
+		return need("answer", d.Answer)
+	}
+	return Errorf(Invalid, "the decision %q is not possible here", d.Verdict)
 }

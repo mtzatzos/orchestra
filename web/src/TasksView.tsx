@@ -80,6 +80,7 @@ const gateLabel = { none: "", human: "You approve", conductor: "Conductor review
 
 function StepColumn({ step, items }: { step: Step; items: Item[] }) {
   const gated = items.find((i) => i.state === "awaiting_approval");
+  const label = gated ? gateLabel.human : gateLabel[step.gate]; // the conductor can ask the user
   return (
     <li>
       <h3>{step.id}</h3>
@@ -94,7 +95,7 @@ function StepColumn({ step, items }: { step: Step; items: Item[] }) {
         </a>
       ))}
       {step.gate !== "none" && (
-        <span className="gate">{gated ? <a href={`#/review/${gated.id}`}>{gateLabel[step.gate]}</a> : gateLabel[step.gate]}</span>
+        <span className="gate">{gated ? <a href={`#/review/${gated.id}`}>{label}</a> : label}</span>
       )}
     </li>
   );
