@@ -1,0 +1,48 @@
+// Package runtime defines where agents execute.
+package runtime
+
+import (
+	"context"
+
+	"github.com/mtzatzos/orchestra/internal/domain"
+)
+
+// Runtime starts agents in terminals that outlive orc, and talks to them.
+//
+// An error from a method means that the runtime could not answer. It never
+// means that the block is gone: Status reports that.
+type Runtime interface {
+	// Ping checks that the runtime can be reached.
+	Ping(ctx context.Context) error
+	// Start runs a program in a new block.
+	Start(ctx context.Context, spec StartSpec) (domain.BlockRef, error)
+	// Find looks for a block by label. It returns nil if there is none.
+	Find(ctx context.Context, label string) (*domain.BlockRef, error)
+	// Status reports whether the program runs, and its last known signal.
+	Status(ctx context.Context, b domain.BlockRef) (Status, error)
+	// Say types a message, which can have many lines, and submits it.
+	Say(ctx context.Context, b domain.BlockRef, text string) error
+	// Press sends key presses, for example "1", "enter" or "ctrl+c".
+	Press(ctx context.Context, b domain.BlockRef, keys ...string) error
+	// Capture returns the terminal content as "text" or "html".
+	Capture(ctx context.Context, b domain.BlockRef, format string) (string, error)
+	// Close ends the program and removes the block. A block that is gone is not an error.
+	Close(ctx context.Context, b domain.BlockRef) error
+	// Signals sends the notifications of all blocks until ctx ends. It
+	// reconnects by itself. Signals can be lost while it is disconnected.
+	Signals(ctx context.Context) <-chan domain.Signal
+}
+
+// StartSpec describes a program to run. No shell interprets Argv.
+type StartSpec struct {
+	Label string
+	Cwd   string
+	Argv  []string
+}
+
+// Status is the condition of a block.
+type Status struct {
+	Alive bool
+	// Signal is the last state that the program reported, or nil.
+	Signal *domain.Signal
+}
