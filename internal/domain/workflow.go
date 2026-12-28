@@ -195,3 +195,25 @@ const (
 	CommentSent     CommentState = "sent"
 	CommentResolved CommentState = "resolved"
 )
+
+// Question is a question of the user to the agent of a round.
+type Question struct {
+	ID     int64  `json:"id"`
+	ItemID int64  `json:"work_item_id"`
+	Body   string `json:"body"`
+	Answer string `json:"answer"`
+	// Detail describes a dialog that the agent shows before it answers.
+	Detail     string        `json:"detail,omitempty"`
+	State      QuestionState `json:"state"`
+	CreatedAt  time.Time     `json:"created_at"`
+	AnsweredAt *time.Time    `json:"answered_at"`
+}
+
+// QuestionState is the state of a question.
+type QuestionState string
+
+const (
+	QuestionOpen       QuestionState = "open"
+	QuestionAnswered   QuestionState = "answered"
+	QuestionUnanswered QuestionState = "unanswered"
+)

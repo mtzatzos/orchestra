@@ -55,7 +55,7 @@ func New() *cobra.Command {
 		serveCommand(&cfg), projectCommand(&c), addCommand(&c), listCommand(&c), showCommand(&c), logsCommand(&c), replyCommand(&c),
 		actionCommand(&c, "cancel", "Stop the agent of a work item, or remove the item from the queue"),
 		retryCommand(&c), taskCommand(&c), workflowCommand(&c), artifactsCommand(&c),
-		actionCommand(&c, "approve", "Approve the round of a work item that waits for approval"), requestChangesCommand(&c),
+		actionCommand(&c, "approve", "Approve the round of a work item that waits for approval"), requestChangesCommand(&c), askCommand(&c),
 		&cobra.Command{Use: "doctor", Short: "Check the programs that orc needs", Args: cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, _ []string) error {
 				return app.Doctor(cmd.Context(), cfg, cmd.OutOrStdout())

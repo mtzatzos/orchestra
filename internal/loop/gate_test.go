@@ -214,3 +214,64 @@ func TestCancelTask(t *testing.T) {
 	e.want(ids[0], domain.ItemQueued)
 	e.want(ids[2], domain.ItemBlocked)
 }
+
+func TestAsk(t *testing.T) {
+	e := newEnv(t)
+	_, ids := e.task(threeSteps)
+	plan := ids[0]
+	e.loop.tick(e.ctx)
+	ask := func() error {
+		return e.in(func() error { _, err := e.loop.Ask(e.ctx, plan, "Why?"); return err })
+	}
+	if err := ask(); domain.CodeOf(err) != domain.Conflict {
+		t.Errorf("asked an agent that works: %v", err)
+	}
+	e.file(plan, "docs/plan.md", "# Plan\n")
+	e.succeed(plan)
+	question := func(want domain.QuestionState, answer string) {
+		t.Helper()
+		list, err := e.store.Questions(e.ctx, plan)
+		if err != nil || len(list) == 0 {
+			t.Fatal(list, err)
+		}
+		if q := list[len(list)-1]; q.State != want || q.Answer != answer {
+			t.Errorf("question %+v, want %s %q", q, want, answer)
+		}
+	}
+	if err := ask(); err != nil {
+		t.Fatal(err)
+	}
+	e.loop.tick(e.ctx) // the signal of the last turn is not the answer
+	question(domain.QuestionOpen, "")
+	if err := ask(); domain.CodeOf(err) != domain.Conflict {
+		t.Errorf("second question: %v", err)
+	}
+	if err := e.in(func() error { return e.loop.Approve(e.ctx, plan) }); domain.CodeOf(err) != domain.Conflict {
+		t.Errorf("approved while the agent answers: %v", err)
+	}
+	e.report(plan, domain.SignalTurnStarted, "")
+	e.report(plan, domain.SignalNeedsInput, domain.InputPermission)
+	e.want(plan, domain.ItemAwaitingApproval)
+	e.report(plan, domain.SignalTurnStarted, "")
+	e.file(plan, ".orchestra/answers/1.md", "Because.\n")
+	e.report(plan, domain.SignalTurnEnded, "")
+	question(domain.QuestionAnswered, "Because.")
+	if r := e.want(plan, domain.ItemAwaitingApproval); r.Round != 1 || r.Result == nil {
+		t.Errorf("run %+v", r)
+	}
+
+	// The agent changes a file and writes no answer.
+	if err := ask(); err != nil {
+		t.Fatal(err)
+	}
+	e.report(plan, domain.SignalTurnStarted, "")
+	e.file(plan, "docs/plan.md", "# Other plan\n")
+	e.report(plan, domain.SignalTurnEnded, "")
+	question(domain.QuestionUnanswered, "")
+	r := e.want(plan, domain.ItemAwaitingApproval)
+	a, _ := e.store.Artifacts(e.ctx, plan, 2)
+	if r.Round != 2 || !strings.Contains(r.InputDetail, "changed files") || r.Result == nil || len(a) != 1 || *a[0].Content != "# Other plan\n" {
+		t.Errorf("run %+v artifacts %+v", r, a)
+	}
+	e.must(func() error { return e.loop.Approve(e.ctx, plan) })
+}

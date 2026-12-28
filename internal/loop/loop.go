@@ -119,7 +119,14 @@ func (l *Loop) Reply(ctx context.Context, itemID int64, reply domain.Reply) erro
 			return err
 		}
 		if item.State != domain.ItemNeedsInput {
-			return domain.Errorf(domain.Conflict, "work item %d does not wait for input; its state is %s", itemID, item.State)
+			// While the agent answers a question at a gate, it can show a dialog.
+			question, err := l.store.OpenQuestion(ctx, itemID)
+			if err != nil {
+				return err
+			}
+			if question == nil || question.Detail == "" || len(reply.Keys) == 0 {
+				return domain.Errorf(domain.Conflict, "work item %d does not wait for input; its state is %s", itemID, item.State)
+			}
 		}
 		// The signals of the agent change the state, not the reply itself.
 		run := *item.Run
@@ -374,7 +381,7 @@ func (l *Loop) reconcileAndDispatch(ctx context.Context) error {
 
 func (l *Loop) reconcile(ctx context.Context, run domain.Run) error {
 	if run.State.AtGate() {
-		return nil // a decision is necessary, not an agent
+		return l.reconcileGate(ctx, run)
 	}
 	// Dispatch is synchronous. Thus a run that is still in "starting" here was
 	// interrupted when orc stopped.
@@ -511,7 +518,7 @@ func (l *Loop) receive(ctx context.Context, s domain.Signal) error {
 
 func (l *Loop) apply(ctx context.Context, run domain.Run, s domain.Signal) error {
 	if run.State.AtGate() {
-		return nil
+		return l.applyAtGate(ctx, run, s)
 	}
 	if s.Kind == domain.SignalExited {
 		return l.finish(ctx, run, "agent exited without a result")

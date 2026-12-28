@@ -244,3 +244,39 @@ func requestChangesCommand(c *client) *cobra.Command {
 	cmd.Flags().StringVarP(&comment, "message", "m", "", "general comment")
 	return cmd
 }
+
+func askCommand(c *client) *cobra.Command {
+	return &cobra.Command{Use: "ask <id> <question>", Short: "Ask the agent of a round that waits for approval, and wait for the answer", Args: cobra.ExactArgs(2),
+		RunE: withID(func(cmd *cobra.Command, id int64, args []string) error {
+			path := fmt.Sprintf("/api/items/%d/questions", id)
+			var asked domain.Question
+			if err := c.call(cmd.Context(), "POST", path, map[string]string{"body": args[0]}, &asked); err != nil {
+				return err
+			}
+			shown := ""
+			for {
+				var questions []domain.Question
+				if err := c.call(cmd.Context(), "GET", path, nil, &questions); err != nil {
+					return err
+				}
+				for _, q := range questions {
+					switch {
+					case q.ID != asked.ID:
+					case q.State == domain.QuestionAnswered:
+						fmt.Fprintln(cmd.OutOrStdout(), q.Answer)
+						return nil
+					case q.State == domain.QuestionUnanswered:
+						return fmt.Errorf("the agent did not write an answer; look at its terminal with: orc logs %d", id)
+					case q.Detail != "" && q.Detail != shown:
+						shown = q.Detail
+						fmt.Fprintf(cmd.ErrOrStderr(), "The agent shows a dialog: %s\nAnswer it with: orc reply %d --key <key>\n", q.Detail, id)
+					}
+				}
+				select {
+				case <-cmd.Context().Done():
+					return nil
+				case <-time.After(time.Second):
+				}
+			}
+		})}
+}

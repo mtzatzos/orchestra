@@ -34,10 +34,13 @@ func (f *fakeControl) Cancel(context.Context, int64) error {
 func (f *fakeControl) Retry(context.Context, int64, string) error          { return nil }
 func (f *fakeControl) Approve(context.Context, int64) error                { return nil }
 func (f *fakeControl) RequestChanges(context.Context, int64, string) error { return nil }
-func (f *fakeControl) CancelTask(context.Context, int64) error             { return nil }
-func (f *fakeControl) RetryTask(context.Context, int64) error              { return nil }
-func (f *fakeControl) CleanUp(context.Context, int64) error                { return nil }
-func (f *fakeControl) Wake()                                               { f.wakes++ }
+func (f *fakeControl) Ask(_ context.Context, id int64, body string) (domain.Question, error) {
+	return domain.Question{ItemID: id, Body: body, State: domain.QuestionOpen}, nil
+}
+func (f *fakeControl) CancelTask(context.Context, int64) error { return nil }
+func (f *fakeControl) RetryTask(context.Context, int64) error  { return nil }
+func (f *fakeControl) CleanUp(context.Context, int64) error    { return nil }
+func (f *fakeControl) Wake()                                   { f.wakes++ }
 func (f *fakeControl) Status() domain.Status {
 	return domain.Status{Modes: []string{"manual", "plan"}, PermissionMode: "manual"}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/mtzatzos/orchestra/internal/domain"
 	"github.com/mtzatzos/orchestra/internal/gitx"
+	"github.com/mtzatzos/orchestra/internal/review"
 	"github.com/mtzatzos/orchestra/internal/store"
 	"github.com/mtzatzos/orchestra/internal/workflow"
 )
@@ -34,6 +35,15 @@ type NewTask struct {
 type RoundArtifacts struct {
 	Round     int               `json:"round"`
 	Artifacts []domain.Artifact `json:"artifacts"`
+}
+
+// ArtifactDetail is an artifact with its content.
+type ArtifactDetail struct {
+	domain.Artifact
+	// Patch is the difference to the version in the round PatchSince, or to the
+	// start of the step if PatchSince is 0. It is only there on request.
+	Patch      *string `json:"patch,omitempty"`
+	PatchSince int     `json:"patch_since,omitempty"`
 }
 
 // RoundChanges is the code change of one round.
@@ -110,6 +120,39 @@ func (s *Server) taskRoutes(handle func(string, func(*http.Request) (any, error)
 		files, err := s.store.Changes(r.Context(), id, round)
 		return RoundChanges{Round: round, Files: files}, err
 	}))
+	handle("GET /api/items/{id}/comments", withID(s.comments))
+	handle("POST /api/items/{id}/comments", withID(s.addComment))
+	handle("PATCH /api/comments/{id}", withID(func(r *http.Request, id int64) (any, error) {
+		var in struct {
+			Body  *string             `json:"body"`
+			State domain.CommentState `json:"state"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, err
+		}
+		if in.Body != nil && in.State == "" {
+			return s.store.EditComment(r.Context(), id, *in.Body)
+		}
+		if in.State == domain.CommentResolved && in.Body == nil {
+			return s.store.ResolveComment(r.Context(), id)
+		}
+		return nil, domain.Errorf(domain.Invalid, `give a new body, or the state "resolved"`)
+	}))
+	handle("DELETE /api/comments/{id}", withID(func(r *http.Request, id int64) (any, error) {
+		return ok, s.store.DeleteComment(r.Context(), id)
+	}))
+	handle("GET /api/items/{id}/questions", withID(func(r *http.Request, id int64) (any, error) {
+		return s.store.Questions(r.Context(), id)
+	}))
+	handle("POST /api/items/{id}/questions", withID(func(r *http.Request, id int64) (any, error) {
+		var in struct {
+			Body string `json:"body"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, err
+		}
+		return s.control.Ask(r.Context(), id, in.Body)
+	}))
 	handle("POST /api/items/{id}/approve", action(func(ctx context.Context, id int64) error { return s.control.Approve(ctx, id) }))
 	handle("POST /api/items/{id}/request-changes", withID(func(r *http.Request, id int64) (any, error) {
 		var in struct {
@@ -147,7 +190,95 @@ func (s *Server) artifact(r *http.Request, id int64) (any, error) {
 	if err != nil {
 		return nil, domain.Errorf(domain.Invalid, "%q is not an artifact ID", r.PathValue("artifact"))
 	}
-	return s.store.Artifact(r.Context(), id, artifactID)
+	a, err := s.store.Artifact(r.Context(), id, artifactID)
+	if err != nil || r.FormValue("diff") != "prev" {
+		return ArtifactDetail{Artifact: a}, err
+	}
+	out := ArtifactDetail{Artifact: a}
+	previous, err := s.store.PreviousArtifact(r.Context(), a)
+	if err != nil {
+		return nil, err
+	}
+	if previous != nil {
+		out.PatchSince = previous.Round
+		if previous.Content != nil && a.Content != nil {
+			patch := review.Patch(a.Path, *previous.Content, *a.Content)
+			out.Patch = &patch
+		}
+		return out, nil
+	}
+	// The first version of the file: compare it with the start of the step.
+	changes, err := s.store.Changes(r.Context(), id, a.Round)
+	for _, c := range changes {
+		if c.Path == a.Path {
+			out.Patch = c.Patch
+		}
+	}
+	return out, err
+}
+
+func (s *Server) round(ctx context.Context, itemID int64, round int) (out review.Round, err error) {
+	if out.Artifacts, err = s.store.Artifacts(ctx, itemID, round); err == nil {
+		out.Changes, err = s.store.Changes(ctx, itemID, round)
+	}
+	return out, err
+}
+
+func (s *Server) comments(r *http.Request, id int64) (any, error) {
+	item, err := s.store.Item(r.Context(), id)
+	if err != nil {
+		return nil, err
+	}
+	comments, err := s.store.Comments(r.Context(), id)
+	if err != nil || item.Run == nil {
+		return comments, err
+	}
+	latest := item.Run.Round
+	if item.Run.State.Active() {
+		latest-- // this round has no result yet
+	}
+	rounds := map[int]review.Round{}
+	load := func(n int) review.Round {
+		if _, ok := rounds[n]; !ok && err == nil {
+			rounds[n], err = s.round(r.Context(), id, n)
+		}
+		return rounds[n]
+	}
+	for i, c := range comments {
+		if c.State != domain.CommentDraft && c.Round < latest {
+			comments[i].Progress = review.Progress(c, load(c.Round), load(latest))
+		}
+	}
+	return comments, err
+}
+
+func (s *Server) addComment(r *http.Request, id int64) (any, error) {
+	var in struct {
+		Path      string `json:"path"`
+		LineStart int    `json:"line_start"`
+		LineEnd   int    `json:"line_end"`
+		Body      string `json:"body"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return nil, err
+	}
+	item, err := s.store.Item(r.Context(), id)
+	if err != nil {
+		return nil, err
+	}
+	if item.State != domain.ItemAwaitingApproval {
+		return nil, domain.Errorf(domain.Conflict, "work item %d does not wait for approval; its state is %s", id, item.State)
+	}
+	round, err := s.round(r.Context(), id, item.Run.Round)
+	if err != nil {
+		return nil, err
+	}
+	quote, err := round.Quote(in.Path, in.LineStart, in.LineEnd)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.AddDraft(r.Context(), domain.Comment{ItemID: id, Round: item.Run.Round, Path: in.Path,
+		LineStart: in.LineStart, LineEnd: in.LineEnd, Quote: quote, Body: in.Body, Author: "user"})
 }
 
 func (s *Server) taskDetail(ctx context.Context, id int64) (TaskDetail, error) {

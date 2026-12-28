@@ -111,6 +111,39 @@ export interface Artifact {
   size: number;
   /** null when the file is binary or too large, and in lists. */
   content: string | null;
+  /** The difference to the round patch_since, or to the start of the step. */
+  patch?: string;
+  patch_since?: number;
+}
+
+export interface Comment {
+  id: number;
+  work_item_id: number;
+  round: number;
+  path: string;
+  line_start: number;
+  line_end: number;
+  quote: string;
+  body: string;
+  author: "user" | "conductor";
+  state: "draft" | "sent" | "resolved";
+  progress?: "addressed" | "unchanged" | "outdated";
+}
+
+export interface NewComment {
+  path: string;
+  line_start: number;
+  line_end: number;
+  body: string;
+}
+
+export interface Question {
+  id: number;
+  work_item_id: number;
+  body: string;
+  answer: string;
+  detail?: string;
+  state: "open" | "answered" | "unanswered";
 }
 
 export interface FileChange {
@@ -172,6 +205,11 @@ export const api = {
   retry: (id: number, model = "") => call("POST", `/items/${id}/retry`, { model }),
   approve: (id: number) => call("POST", `/items/${id}/approve`),
   requestChanges: (id: number, comment: string) => call("POST", `/items/${id}/request-changes`, { comment }),
+  addComment: (id: number, comment: NewComment) => call<Comment>("POST", `/items/${id}/comments`, comment),
+  editComment: (id: number, body: string) => call<Comment>("PATCH", `/comments/${id}`, { body }),
+  resolveComment: (id: number) => call<Comment>("PATCH", `/comments/${id}`, { state: "resolved" }),
+  deleteComment: (id: number) => call("DELETE", `/comments/${id}`),
+  ask: (id: number, body: string) => call<Question>("POST", `/items/${id}/questions`, { body }),
   addTask: (task: NewTask) => call<Task>("POST", "/tasks", { ...task, source: "ui" }),
   taskAction: (id: number, action: "cancel" | "retry" | "cleanup") => call("POST", `/tasks/${id}/${action}`),
   addProject: (p: { name: string; repo_path: string; base_branch: string }) => call<Project>("POST", "/projects", p),
@@ -219,13 +257,18 @@ export const useArtifacts = (id: number, round: number) =>
 export const useArtifact = (id: number, artifact: number) =>
   useQuery({
     queryKey: [...keys.round(id), "artifact", artifact],
-    queryFn: () => call<Artifact>("GET", `/items/${id}/artifacts/${artifact}`),
+    queryFn: () => call<Artifact>("GET", `/items/${id}/artifacts/${artifact}?diff=prev`),
   });
 export const useChanges = (id: number, round: number) =>
   useQuery({
     queryKey: [...keys.round(id), "changes", round],
     queryFn: () => call<{ files: FileChange[] }>("GET", `/items/${id}/changes?round=${round}`),
   });
+
+export const useComments = (id: number) =>
+  useQuery({ queryKey: [...keys.round(id), "comments"], queryFn: () => call<Comment[]>("GET", `/items/${id}/comments`) });
+export const useQuestions = (id: number) =>
+  useQuery({ queryKey: [...keys.round(id), "questions"], queryFn: () => call<Question[]>("GET", `/items/${id}/questions`) });
 
 /** The terminal is read again every two seconds while the run is active. */
 export const useTerminal = (id: number, enabled: boolean, active: boolean) =>
@@ -241,6 +284,8 @@ function upsertItem(client: QueryClient, item: Item) {
     if (!list) return list;
     return list.some((i) => i.id === item.id) ? list.map((i) => (i.id === item.id ? item : i)) : [item, ...list];
   });
+  // The progress of the comments depends on the latest round.
+  void client.invalidateQueries({ queryKey: [...keys.round(item.id), "comments"] });
   client.setQueryData<ItemDetail>(keys.item(item.id), (old) => {
     if (!old) return old;
     const run = item.run;
@@ -274,6 +319,10 @@ export function useLiveUpdates(): boolean {
     on<Item>("item.updated", (item) => upsertItem(client, item));
     on<Task>("task.created", (task) => upsertTask(client, task));
     on<Task>("task.updated", (task) => upsertTask(client, task));
+    on<Comment>("comment.updated", (c) => void client.invalidateQueries({ queryKey: [...keys.round(c.work_item_id), "comments"] }));
+    on<Question>("question.updated", (q) => {
+      void client.invalidateQueries({ queryKey: [...keys.round(q.work_item_id), "questions"] });
+    });
     on<Status>("status.updated", (status) => client.setQueryData(keys.status, status));
     on<TimelineEvent>("event.appended", (event) => {
       client.setQueryData<TimelineEvent[]>(keys.events(event.work_item_id), (list) =>

@@ -57,6 +57,9 @@ func (l *Loop) Approve(ctx context.Context, itemID int64) error {
 		if err != nil {
 			return err
 		}
+		if err := l.noOpenQuestion(ctx, itemID); err != nil {
+			return err
+		}
 		if err := l.store.MoveRun(ctx, item.Run.ID, store.Move{To: domain.RunSucceeded}); err != nil {
 			return err
 		}
@@ -72,6 +75,9 @@ func (l *Loop) RequestChanges(ctx context.Context, itemID int64, note string) er
 	return l.do(ctx, func(ctx context.Context) error {
 		item, err := l.atHumanGate(ctx, itemID)
 		if err != nil {
+			return err
+		}
+		if err := l.noOpenQuestion(ctx, itemID); err != nil {
 			return err
 		}
 		comments, err := l.store.Drafts(ctx, itemID)

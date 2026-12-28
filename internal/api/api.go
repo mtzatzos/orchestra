@@ -29,6 +29,7 @@ type Controller interface {
 	Retry(ctx context.Context, itemID int64, model string) error
 	Approve(ctx context.Context, itemID int64) error
 	RequestChanges(ctx context.Context, itemID int64, note string) error
+	Ask(ctx context.Context, itemID int64, body string) (domain.Question, error)
 	CancelTask(ctx context.Context, taskID int64) error
 	RetryTask(ctx context.Context, taskID int64) error
 	CleanUp(ctx context.Context, taskID int64) error
@@ -74,6 +75,14 @@ func New(s *store.Store, terminal Terminal, workflows workflow.Library, ui fs.FS
 func (s *Server) PublishStatus(status domain.Status) { s.hub.send("status.updated", status) }
 
 func (s *Server) announce(c store.Change) {
+	if c.Comment != nil {
+		s.hub.send("comment.updated", c.Comment)
+		return
+	}
+	if c.Question != nil {
+		s.hub.send("question.updated", c.Question)
+		return
+	}
 	item, err := s.store.Item(context.Background(), c.ItemID)
 	if err != nil {
 		slog.Error("cannot announce a change", "item", c.ItemID, "error", err)

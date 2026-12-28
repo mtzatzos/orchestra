@@ -33,6 +33,9 @@ type Change struct {
 	ItemID  int64
 	Created bool          // the item is new
 	Event   *domain.Event // nil if there is no timeline event
+	// Comment and Question are set, alone, when one of them changed.
+	Comment  *domain.Comment
+	Question *domain.Question
 }
 
 // Store is the SQLite database.
@@ -496,7 +499,9 @@ func (t *tx) moveRun(id int64, m Move) error {
 		return err
 	}
 	// A run that needs input can change only what it waits for.
-	if !(run.State == domain.RunNeedsInput && m.To == domain.RunNeedsInput) {
+	// A new round can also start while the last one waits for approval.
+	sameState := run.State == m.To && (m.To == domain.RunNeedsInput || m.To == domain.RunAwaitingApproval && m.NextRound)
+	if !sameState {
 		if err := domain.CheckRunMove(run.State, m.To); err != nil {
 			return err
 		}
@@ -508,6 +513,11 @@ func (t *tx) moveRun(id int64, m Move) error {
 	}
 	if m.At.IsZero() {
 		m.At = t.now
+	}
+	if run.State == domain.RunAwaitingApproval && m.To != domain.RunAwaitingApproval {
+		if err := t.closeQuestion(run.ItemID, domain.QuestionUnanswered, ""); err != nil {
+			return err
+		}
 	}
 	if m.Result == nil && run.State.AtGate() && m.To != domain.RunRunning {
 		m.Result = run.Result // the decision does not change what the agent reported

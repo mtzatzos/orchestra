@@ -103,7 +103,7 @@ func Review(dir string, round int, comments []domain.Comment) (message string, e
 	if err := clearResult(dir); err != nil {
 		return "", err
 	}
-	return "Read " + name + ", address every comment, commit, then write the result file again.", nil
+	return "Read " + name + ", address every comment, then write the result file again.", nil
 }
 
 // Journal appends one line to the journal of the task. The conductor and the
@@ -142,4 +142,25 @@ func readJSON(dir, name string, into any) (found bool, err error) {
 		return true, fmt.Errorf("%s is not valid JSON: %w", name, err)
 	}
 	return true, nil
+}
+
+func answerFile(id int64) string { return fmt.Sprintf("%s/answers/%d.md", dirName, id) }
+
+// Question gives the message that asks the agent something. The agent answers
+// in a file.
+func Question(dir string, id int64, body string) (message string, err error) {
+	// The agent must not have to make the directory.
+	if err := os.MkdirAll(filepath.Join(dir, dirName, "answers"), 0o755); err != nil {
+		return "", err
+	}
+	return "Answer this question by writing " + answerFile(id) + " with the Write tool. Do not change any other file.\n\n" + body, nil
+}
+
+// Answer reads the answer to a question. It is empty if there is none.
+func Answer(dir string, id int64) (string, error) {
+	text, err := os.ReadFile(filepath.Join(dir, answerFile(id)))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	return strings.TrimSpace(string(text)), err
 }
