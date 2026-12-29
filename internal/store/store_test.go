@@ -54,7 +54,11 @@ func TestClaimOrderAndLimit(t *testing.T) {
 func TestRunLifecycleWritesEvents(t *testing.T) {
 	s := newStore(t)
 	var changes []string
-	s.OnChange(func(c Change) { changes = append(changes, c.Event.Type) })
+	s.OnChange(func(c Change) {
+		if c.Event != nil {
+			changes = append(changes, c.Event.Type)
+		}
+	})
 	item := add(t, s, "x", 0)
 	runs, _ := s.Claim(ctx, 1)
 	id := runs[0].ID
@@ -100,14 +104,14 @@ func TestRunLifecycleWritesEvents(t *testing.T) {
 func TestRetryMakesNextAttempt(t *testing.T) {
 	s := newStore(t)
 	item := add(t, s, "x", 0)
-	if err := s.Requeue(ctx, item.ID); domain.CodeOf(err) != domain.Conflict {
+	if err := s.Requeue(ctx, item.ID, ""); domain.CodeOf(err) != domain.Conflict {
 		t.Errorf("requeue of a queued item: %v", err)
 	}
 	runs, _ := s.Claim(ctx, 1)
 	if err := s.MoveRun(ctx, runs[0].ID, Move{To: domain.RunFailed, Error: "no"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Requeue(ctx, item.ID); err != nil {
+	if err := s.Requeue(ctx, item.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	runs, _ = s.Claim(ctx, 1)
@@ -134,7 +138,7 @@ func TestRemoveProject(t *testing.T) {
 	if got, err := s.Item(ctx, item.ID); err != nil || got.Project != "p" {
 		t.Errorf("history lost: %+v %v", got, err)
 	}
-	if err := s.Requeue(ctx, item.ID); domain.CodeOf(err) != domain.Conflict {
+	if err := s.Requeue(ctx, item.ID, ""); domain.CodeOf(err) != domain.Conflict {
 		t.Errorf("requeued for a removed project: %v", err)
 	}
 	if _, err := s.AddProject(ctx, "p", "/other", "main"); err != nil {

@@ -1,22 +1,28 @@
 // Package worker defines the agent program that a run launches.
 package worker
 
-import "github.com/mtzatzos/orchestra/internal/domain"
-
-// Worker knows how one agent program is started, answered and read.
+// Worker knows how one agent program is started and answered. The files that
+// orc exchanges with the agent are in package mailbox.
 type Worker interface {
 	// PermissionModes lists the permitted modes. The first one asks before risky actions.
 	PermissionModes() []string
-	// Prepare writes the files that the agent needs into its worktree and
-	// removes the result of an earlier start.
-	Prepare(dir, prompt string) error
-	// PrivatePath is the pattern of those files, for the git exclude file.
-	PrivatePath() string
 	// Command is the program to launch in the worktree.
-	Command(permissionMode string) []string
+	Command(o LaunchOptions) []string
 	// DismissKey closes an open dialog of the agent without a consent.
 	DismissKey() string
-	// Result reads what the agent reported. It returns nil without an error if
-	// there is no report, and an error if the report cannot be used.
-	Result(dir string) (*domain.Result, error)
+}
+
+// LaunchOptions describe one agent.
+type LaunchOptions struct {
+	Message        string // the first message to the agent
+	PermissionMode string
+	Model          string // empty: the default of the program
+	// ReplyFile is a file in the worktree. At the end of each turn, the program
+	// saves a JSON object there, with the last message of the agent in
+	// "last_assistant_message". Empty: the replies are not saved.
+	ReplyFile string
+	// Conductor is true for an agent that only makes a decision. It can read
+	// everything, and it can write only the files that orc reads the decision
+	// from. It never asks for a permission. PermissionMode has no effect.
+	Conductor bool
 }

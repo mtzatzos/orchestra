@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/mtzatzos/orchestra/internal/domain"
 	"github.com/mtzatzos/orchestra/internal/store"
+	"github.com/mtzatzos/orchestra/internal/workflow"
 )
 
 type fakeControl struct {
@@ -28,8 +31,26 @@ func (f *fakeControl) Reply(_ context.Context, _ int64, r domain.Reply) error {
 func (f *fakeControl) Cancel(context.Context, int64) error {
 	return domain.Errorf(domain.Conflict, "no")
 }
-func (f *fakeControl) Retry(context.Context, int64) error { return nil }
-func (f *fakeControl) Wake()                              { f.wakes++ }
+func (f *fakeControl) Retry(context.Context, int64, string) error          { return nil }
+func (f *fakeControl) Approve(context.Context, int64) error                { return nil }
+func (f *fakeControl) RequestChanges(context.Context, int64, string) error { return nil }
+func (f *fakeControl) Ask(_ context.Context, id int64, body string) (domain.Question, error) {
+	return domain.Question{ItemID: id, Body: body, State: domain.QuestionOpen}, nil
+}
+func (f *fakeControl) Expansions(context.Context, int64) ([]domain.Expansion, error) { return nil, nil }
+func (f *fakeControl) SaveExpansion(context.Context, int64, string, []domain.Entry) error {
+	return nil
+}
+func (f *fakeControl) CancelTask(context.Context, int64) error { return nil }
+func (f *fakeControl) DeleteTask(_ context.Context, _ int64, discard bool) error {
+	if !discard {
+		return domain.Errorf(domain.Uncommitted, "not committed")
+	}
+	return nil
+}
+func (f *fakeControl) RetryTask(context.Context, int64) error { return nil }
+func (f *fakeControl) CleanUp(context.Context, int64) error   { return nil }
+func (f *fakeControl) Wake()                                  { f.wakes++ }
 func (f *fakeControl) Status() domain.Status {
 	return domain.Status{Modes: []string{"manual", "plan"}, PermissionMode: "manual"}
 }
@@ -44,7 +65,7 @@ func newServer(t *testing.T) (*httptest.Server, *fakeControl) {
 		t.Fatal(err)
 	}
 	control := &fakeControl{}
-	srv := httptest.NewServer(New(s, control, "/.orchestra/", fstest.MapFS{"index.html": {Data: []byte("<html>ui")}}).Handler(control))
+	srv := httptest.NewServer(New(s, control, workflow.Library{UserDir: t.TempDir(), Defaults: workflow.Defaults{PermissionMode: "manual"}}, fstest.MapFS{"index.html": {Data: []byte("<html>ui")}}).Handler(control))
 	t.Cleanup(func() { srv.Close(); s.Close() })
 	return srv, control
 }
@@ -116,6 +137,49 @@ func TestRoutes(t *testing.T) {
 	}
 	if control.wakes != 1 || len(control.reply.Keys) != 1 {
 		t.Errorf("control %+v", control)
+	}
+}
+
+func TestTaskRoutes(t *testing.T) {
+	srv, _ := newServer(t)
+	dir := repo(t)
+	os.MkdirAll(filepath.Join(dir, ".orchestra", "workflows"), 0o755)
+	const w = "name: w\\ninput: {idea: {type: text}}\\nsteps:\\n  - {id: a, prompt: '{{input.idea}}', outputs: [x.md], gate: human}\\n  - {id: b, prompt: p"
+	text := strings.ReplaceAll(w, "\\n", "\n")
+	os.WriteFile(filepath.Join(dir, ".orchestra", "workflows", "w.yaml"), []byte(text+"}\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, ".orchestra", "workflows", "bad.yaml"), []byte("name: bad\nsteps: [{id: a, prompt: p, permission_mode: nope}]"), 0o644)
+	for _, s := range []struct {
+		method, path, body string
+		code               int
+		contains           string
+	}{
+		{"POST", "/api/projects", `{"name":"p","repo_path":"` + dir + `"}`, 200, ""},
+		{"GET", "/api/workflows?project=p", "", 200, `"origin":"project"`},
+		{"GET", "/api/workflows?project=p", "", 200, `unknown permission mode`},
+		{"GET", "/api/workflows?project=q", "", 400, "not registered"},
+		{"POST", "/api/workflows/validate", `{"text":"` + w + `}"}`, 200, `"needs":["a"]`},
+		{"POST", "/api/workflows/validate", `{"text":"` + w + `, gate: x}"}`, 400, "unknown gate"},
+		{"POST", "/api/tasks", `{"project":"p","workflow":"nope","title":"t","source":"ui"}`, 404, "nope"},
+		{"POST", "/api/tasks", `{"project":"p","workflow":"bad","title":"t","source":"ui"}`, 400, "permission mode"},
+		{"POST", "/api/tasks", `{"project":"p","workflow":"w","title":"t","source":"ui"}`, 400, "idea is empty"},
+		{"POST", "/api/tasks", `{"project":"p","workflow":"w","title":"t","input":{"idea":"i"},"source":"ui"}`, 200, `"state":"blocked"`},
+		{"GET", "/api/tasks", "", 200, `"step_id":"b"`},
+		{"GET", "/api/tasks?state=done", "", 200, "[]"},
+		{"GET", "/api/tasks?state=x", "", 400, "unknown state"},
+		{"GET", "/api/tasks/1", "", 200, `"prompt":"i"`},
+		{"GET", "/api/tasks/9", "", 404, "does not exist"},
+		{"GET", "/api/tasks/1/events", "", 200, `"created"`},
+		{"GET", "/api/items/1/artifacts", "", 200, `"artifacts":[]`},
+		{"GET", "/api/items/1/changes?round=1", "", 200, `"files":[]`},
+		{"GET", "/api/items/1/changes?round=x", "", 400, "not a round"},
+		{"GET", "/api/items/1/artifacts/3", "", 404, "no artifact"},
+		{"POST", "/api/items/1/approve", "", 200, "ok"},
+		{"POST", "/api/items/1/request-changes", `{"comment":"x"}`, 200, "ok"},
+		{"POST", "/api/tasks/1/cancel", "", 200, "ok"},
+	} {
+		if code, out := call(t, srv, s.method, s.path, s.body); code != s.code || !strings.Contains(out, s.contains) {
+			t.Errorf("%s %s %s: %d %s", s.method, s.path, s.body, code, out)
+		}
 	}
 }
 

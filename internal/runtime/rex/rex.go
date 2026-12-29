@@ -1,6 +1,6 @@
 // Package rex implements the runtime with the rex command-line tool.
 //
-// The package hides the session that holds the blocks: it finds or creates the
+// The package hides the sessions that hold the blocks: it finds or creates a
 // session when necessary, also after a restart of the Rex server.
 package rex
 
@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -29,80 +30,231 @@ var errNotFound = errors.New("not found")
 // submitDelay lets the program read the text before Enter arrives.
 const submitDelay = 300 * time.Millisecond
 
-// Rex drives one named session on the Rex server.
+// Rex drives the sessions of orc on the Rex server.
 type Rex struct {
 	bin     string
-	session string
+	session string // if it is not empty, it replaces the session of each tab
 	timeout time.Duration
 }
 
 var _ runtime.Runtime = (*Rex)(nil)
 
-// New makes a runtime that keeps its blocks in the session with this label.
+// New makes a runtime. If session is not empty, all the new tabs go in the
+// session with this label, and not in the session that each tab names.
 func New(bin, session string, timeout time.Duration) *Rex {
 	return &Rex{bin: bin, session: session, timeout: timeout}
 }
 
 // Ping implements runtime.Runtime.
 func (r *Rex) Ping(ctx context.Context) error {
-	_, err := r.findSession(ctx)
+	_, err := r.sessions(ctx)
 	return err
 }
 
 // Start implements runtime.Runtime.
 func (r *Rex) Start(ctx context.Context, spec runtime.StartSpec) (domain.BlockRef, error) {
-	session, err := r.findSession(ctx)
-	if err == nil && session == "" {
-		session, err = r.createSession(ctx)
-	}
-	if err != nil {
-		return domain.BlockRef{}, err
-	}
-	var out struct {
-		WindowID string   `json:"window_id"`
-		BlockIDs []string `json:"block_ids"`
-	}
-	args := []string{"run", "-s", session, "--label", spec.Label, "-c", spec.Cwd, "--focus=false", "--keep-open", "--json", "--"}
-	err = r.runJSON(ctx, &out, append(args, spec.Argv...)...)
-	if err == nil && (len(out.BlockIDs) == 0 || out.WindowID == "") {
-		err = errors.New("rex run: the output has no block ID or window ID")
-	}
+	args := []string{"--label", spec.Label, "-c", spec.Cwd, "--focus=false", "--keep-open", "--json", "--"}
+	block, err := r.place(ctx, spec.Tab, append(args, spec.Argv...))
 	if err != nil {
 		// The command can fail after Rex made the block, for example on a timeout.
-		if b, findErr := r.Find(ctx, spec.Label); findErr == nil && b != nil {
+		if b, findErr := r.Find(ctx, spec.Tab, spec.Label); findErr == nil && b != nil {
 			return *b, nil
 		}
 		return domain.BlockRef{}, err
 	}
+	return block, nil
+}
+
+// place makes the block next to a block of the tab, or in a new tab.
+func (r *Rex) place(ctx context.Context, tab runtime.Tab, args []string) (domain.BlockRef, error) {
+	var out struct {
+		WindowID string   `json:"window_id"`
+		BlockIDs []string `json:"block_ids"`
+	}
+	beside, err := r.firstExisting(ctx, tab.Blocks)
+	if err != nil {
+		return domain.BlockRef{}, err
+	}
+	var session, shell string
+	if beside != nil {
+		session = beside.SessionID
+		args = append([]string{"split", "-s", session, "-b", beside.BlockID, "--split", "right"}, args...)
+	} else {
+		if session, shell, err = r.ensureSession(ctx, tab); err != nil {
+			return domain.BlockRef{}, err
+		}
+		args = append([]string{"run", "-s", session}, args...)
+	}
+	if err := r.runJSON(ctx, &out, args...); err != nil {
+		return domain.BlockRef{}, err
+	}
+	if beside != nil {
+		out.WindowID = beside.WindowID // rex split does not report it
+	}
+	if len(out.BlockIDs) == 0 || out.WindowID == "" {
+		return domain.BlockRef{}, fmt.Errorf("rex %s: the output has no block ID or window ID", args[0])
+	}
+	// The look of the tab is not important enough to stop an agent.
+	if beside != nil {
+		err = r.tile(ctx, session, out.WindowID)
+	} else if tab.Title != "" {
+		_, err = r.run(ctx, "", "window", "rename", "-s", session, out.WindowID, windowLabel(tab.Title))
+	}
+	if shell != "" {
+		// Rex puts a shell in a new session. The tab of the task replaces it.
+		err = errors.Join(err, r.Close(ctx, domain.BlockRef{SessionID: session, BlockID: shell}))
+	}
+	if err != nil {
+		slog.Warn("cannot arrange a tab", "window", out.WindowID, "error", err)
+	}
 	return domain.BlockRef{SessionID: session, WindowID: out.WindowID, BlockID: out.BlockIDs[0]}, nil
 }
 
-// Find implements runtime.Runtime.
-func (r *Rex) Find(ctx context.Context, label string) (*domain.BlockRef, error) {
-	session, err := r.findSession(ctx)
-	if err != nil || session == "" {
-		return nil, err
-	}
-	var out struct {
-		Blocks []struct {
-			BlockID  string `json:"block_id"`
-			WindowID string `json:"window_id"`
-			Label    string `json:"label"`
-		} `json:"blocks"`
-	}
-	err = r.runJSON(ctx, &out, "block", "ls", "-s", session, "--json")
-	if errors.Is(err, errNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	for _, b := range out.Blocks {
-		if b.Label == label {
-			return &domain.BlockRef{SessionID: session, WindowID: b.WindowID, BlockID: b.BlockID}, nil
+// firstExisting returns the first block that still exists, with the window that
+// contains it now.
+func (r *Rex) firstExisting(ctx context.Context, candidates []domain.BlockRef) (*domain.BlockRef, error) {
+	known := map[string][]listedBlock{}
+	for _, c := range candidates {
+		if _, ok := known[c.SessionID]; !ok {
+			blocks, err := r.blocks(ctx, c.SessionID)
+			if err != nil {
+				return nil, err
+			}
+			known[c.SessionID] = blocks
+		}
+		for _, b := range known[c.SessionID] {
+			if b.BlockID == c.BlockID && b.WindowID != "" {
+				return &domain.BlockRef{SessionID: c.SessionID, WindowID: b.WindowID, BlockID: b.BlockID}, nil
+			}
 		}
 	}
 	return nil, nil
+}
+
+// windowLabel obeys the limits of Rex: 128 characters and no control characters.
+func windowLabel(title string) string {
+	label := []rune(strings.Join(strings.Fields(clean(title)), " "))
+	if len(label) > 120 {
+		label = append(label[:119], '…')
+	}
+	return string(label)
+}
+
+// pane is a node in the layout of a window: a block or a split.
+type pane struct {
+	BlockID string `json:"block_id"`
+	Split   *struct {
+		Direction string `json:"direction"`
+		Before    pane   `json:"before"`
+		After     pane   `json:"after"`
+	} `json:"split"`
+}
+
+// border is a split between two groups of panes.
+type border struct {
+	before, after string
+	ratio         float64
+}
+
+// borders gives the ratios that make all the panes side by side equally wide.
+// It returns nil if a pane is above a different one, because then the user
+// arranged the tab.
+func (p pane) borders() (panes []string, out []border) {
+	if p.Split == nil {
+		return []string{p.BlockID}, nil
+	}
+	if p.Split.Direction != "horizontal" {
+		return nil, nil
+	}
+	left, leftBorders := p.Split.Before.borders()
+	right, rightBorders := p.Split.After.borders()
+	if left == nil || right == nil {
+		return nil, nil
+	}
+	panes = append(left, right...)
+	out = append([]border{{before: left[len(left)-1], after: right[0], ratio: float64(len(left)) / float64(len(panes))}}, leftBorders...)
+	return panes, append(out, rightBorders...)
+}
+
+func (r *Rex) tile(ctx context.Context, session, window string) error {
+	var out struct {
+		Windows []struct {
+			WindowID string `json:"window_id"`
+			Layers   []struct {
+				Kind   string `json:"kind"`
+				Layout pane   `json:"layout"`
+			} `json:"layers"`
+		} `json:"windows"`
+	}
+	if err := r.runJSON(ctx, &out, "window", "ls", "-s", session, "--json"); err != nil {
+		return err
+	}
+	for _, w := range out.Windows {
+		for _, layer := range w.Layers {
+			if w.WindowID != window || layer.Kind != "tiled" {
+				continue
+			}
+			_, borders := layer.Layout.borders()
+			for _, b := range borders {
+				args, err := json.Marshal(map[string]any{"session_id": session, "direction": "horizontal",
+					"before_block_id": b.before, "after_block_id": b.after, "ratio": b.ratio})
+				if err != nil {
+					return err
+				}
+				if _, err := r.run(ctx, "", "api", "call", "session.resize_pane", string(args)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Find implements runtime.Runtime.
+func (r *Rex) Find(ctx context.Context, tab runtime.Tab, label string) (*domain.BlockRef, error) {
+	session, err := r.findSession(ctx, tab)
+	if err != nil {
+		return nil, err
+	}
+	places := []string{}
+	if session != "" {
+		places = append(places, session)
+	}
+	for _, b := range tab.Blocks {
+		if !slices.Contains(places, b.SessionID) {
+			places = append(places, b.SessionID)
+		}
+	}
+	for _, session := range places {
+		blocks, err := r.blocks(ctx, session)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range blocks {
+			if b.Label == label {
+				return &domain.BlockRef{SessionID: session, WindowID: b.WindowID, BlockID: b.BlockID}, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+type listedBlock struct {
+	BlockID  string `json:"block_id"`
+	WindowID string `json:"window_id"`
+	Label    string `json:"label"`
+}
+
+// blocks lists the blocks of a session. A session that is gone has none.
+func (r *Rex) blocks(ctx context.Context, session string) ([]listedBlock, error) {
+	var out struct {
+		Blocks []listedBlock `json:"blocks"`
+	}
+	err := r.runJSON(ctx, &out, "block", "ls", "-s", session, "--json")
+	if errors.Is(err, errNotFound) {
+		return nil, nil
+	}
+	return out.Blocks, err
 }
 
 // Status implements runtime.Runtime.
@@ -193,19 +345,13 @@ func (r *Rex) Signals(ctx context.Context) <-chan domain.Signal {
 		delay := minDelay
 		for {
 			started := time.Now()
-			// Without a session there is nothing to follow yet. That is not a failure.
-			session, err := r.findSession(ctx)
-			if err == nil && session != "" {
-				err = r.follow(ctx, session, out)
-			}
+			err := r.follow(ctx, out)
 			if ctx.Err() != nil {
 				return
 			}
-			if err != nil {
-				slog.Debug("rex event stream ended", "error", err)
-				delay = min(delay*2, maxDelay)
-			}
-			if err == nil || time.Since(started) > maxDelay {
+			slog.Debug("rex event stream ended", "error", err)
+			delay = min(delay*2, maxDelay)
+			if time.Since(started) > maxDelay {
 				delay = minDelay
 			}
 			select {
@@ -218,11 +364,12 @@ func (r *Rex) Signals(ctx context.Context) <-chan domain.Signal {
 	return out
 }
 
-// follow sends the signals of one event stream until the stream or the session ends.
-func (r *Rex) follow(ctx context.Context, session string, out chan<- domain.Signal) error {
+// follow sends the signals of one event stream until the stream ends. The
+// stream covers all the sessions of the server, also the new ones.
+func (r *Rex) follow(ctx context.Context, out chan<- domain.Signal) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, r.bin, "events", "-s", session, "--json")
+	cmd := exec.CommandContext(ctx, r.bin, "events", "--all", "--json")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -238,11 +385,7 @@ func (r *Rex) follow(ctx context.Context, session string, out chan<- domain.Sign
 		if err != nil {
 			return err
 		}
-		signal, ended := parseEvent(line, time.Now())
-		if ended {
-			// rex events continues to run when its session is gone.
-			return errors.New("the session was destroyed")
-		}
+		signal := parseEvent(line, time.Now())
 		if signal == nil {
 			continue
 		}
@@ -256,9 +399,8 @@ func (r *Rex) follow(ctx context.Context, session string, out chan<- domain.Sign
 
 // parseEvent translates one line of rex events. Events without a meaning for
 // orc give nil.
-func parseEvent(line []byte, now time.Time) (signal *domain.Signal, sessionEnded bool) {
+func parseEvent(line []byte, now time.Time) *domain.Signal {
 	var e struct {
-		Type    string `json:"type"`
 		Payload struct {
 			Event struct {
 				Type    string `json:"type"`
@@ -274,19 +416,17 @@ func parseEvent(line []byte, now time.Time) (signal *domain.Signal, sessionEnded
 	}
 	if err := json.Unmarshal(line, &e); err != nil {
 		slog.Warn("cannot read a rex event", "error", err)
-		return nil, false
+		return nil
 	}
 	event := e.Payload.Event
 	block := event.Payload
 	switch {
-	case e.Type == "session_destroyed":
-		return nil, true
 	case event.Type == "block_closed", event.Type == "block_event" && block.Name == "child_exited":
-		return &domain.Signal{BlockID: block.BlockID, Kind: domain.SignalExited, At: now}, false
+		return &domain.Signal{BlockID: block.BlockID, Kind: domain.SignalExited, At: now}
 	case event.Type == "block_event" && block.Name == "program_status_changed" && block.Payload.Record != nil:
-		return block.Payload.Record.signal(block.BlockID), false
+		return block.Payload.Record.signal(block.BlockID)
 	}
-	return nil, false
+	return nil
 }
 
 // record is a status record of the Rex Program Status Protocol.
@@ -321,36 +461,73 @@ func (r record) signal(blockID string) *domain.Signal {
 	return s
 }
 
-// findSession returns the ID of the session, or an empty string if there is none.
-func (r *Rex) findSession(ctx context.Context) (string, error) {
-	var out struct {
-		Sessions []struct {
-			SessionID string `json:"session_id"`
-			Label     string `json:"label"`
-		} `json:"sessions"`
-	}
-	if err := r.runJSON(ctx, &out, "ls", "--json"); err != nil {
-		return "", err
-	}
-	for _, s := range out.Sessions {
-		if s.Label == r.session {
-			return s.SessionID, nil
-		}
-	}
-	return "", nil
+type listedSession struct {
+	SessionID string `json:"session_id"`
+	Label     string `json:"label"`
 }
 
-func (r *Rex) createSession(ctx context.Context) (string, error) {
+func (r *Rex) sessions(ctx context.Context) ([]listedSession, error) {
 	var out struct {
-		SessionID string `json:"session_id"`
+		Sessions []listedSession `json:"sessions"`
 	}
-	if err := r.runJSON(ctx, &out, "new", r.session, "--json"); err != nil {
+	err := r.runJSON(ctx, &out, "ls", "--json")
+	return out.Sessions, err
+}
+
+// sessionLabel gives the name of the session for a new tab.
+func (r *Rex) sessionLabel(tab runtime.Tab) string {
+	name := r.session
+	if name == "" {
+		name = tab.Session
+	}
+	// Rex would read a name with "-" at the start as an option.
+	if name = strings.TrimLeft(windowLabel(name), "- "); name == "" {
+		return "orchestra"
+	}
+	return name
+}
+
+// findSession returns the ID of the session for a new tab, or an empty string if
+// there is none. A label with the same capital letters is preferred.
+func (r *Rex) findSession(ctx context.Context, tab runtime.Tab) (id string, err error) {
+	sessions, err := r.sessions(ctx)
+	if err != nil {
 		return "", err
 	}
-	if out.SessionID == "" {
-		return "", errors.New("rex new: the output has no session ID")
+	label := r.sessionLabel(tab)
+	for _, s := range sessions {
+		if s.Label == label {
+			return s.SessionID, nil
+		}
+		if id == "" && strings.EqualFold(s.Label, label) {
+			id = s.SessionID
+		}
 	}
-	return out.SessionID, nil
+	return id, nil
+}
+
+// ensureSession finds or makes the session for a new tab. If the session is
+// new, shell is the block that Rex put in it.
+func (r *Rex) ensureSession(ctx context.Context, tab runtime.Tab) (id, shell string, err error) {
+	if id, err = r.findSession(ctx, tab); err != nil || id != "" {
+		return id, "", err
+	}
+	var out struct {
+		SessionID string `json:"session_id"`
+		Windows   []struct {
+			BlockIDs []string `json:"block_ids"`
+		} `json:"initial_windows"`
+	}
+	if err := r.runJSON(ctx, &out, "new", r.sessionLabel(tab), "--json"); err != nil {
+		return "", "", err
+	}
+	if out.SessionID == "" {
+		return "", "", errors.New("rex new: the output has no session ID")
+	}
+	if len(out.Windows) == 1 && len(out.Windows[0].BlockIDs) == 1 {
+		shell = out.Windows[0].BlockIDs[0]
+	}
+	return out.SessionID, shell, nil
 }
 
 func (r *Rex) runJSON(ctx context.Context, into any, args ...string) error {

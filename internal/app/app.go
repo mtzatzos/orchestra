@@ -19,10 +19,13 @@ import (
 
 	"github.com/mtzatzos/orchestra/internal/api"
 	"github.com/mtzatzos/orchestra/internal/config"
+	"github.com/mtzatzos/orchestra/internal/gitx"
 	"github.com/mtzatzos/orchestra/internal/loop"
+	"github.com/mtzatzos/orchestra/internal/mailbox"
 	"github.com/mtzatzos/orchestra/internal/runtime/rex"
 	"github.com/mtzatzos/orchestra/internal/store"
 	"github.com/mtzatzos/orchestra/internal/worker/claudecode"
+	"github.com/mtzatzos/orchestra/internal/workflow"
 	"github.com/mtzatzos/orchestra/web"
 )
 
@@ -57,10 +60,23 @@ func Serve(ctx context.Context, cfg config.Config) error {
 	}
 	defer db.Close()
 	runtime := rex.New(cfg.Rex.Bin, cfg.Rex.Session, cfg.Rex.CommandTimeout)
-	server := api.New(db, runtime, worker.PrivatePath(), web.Files())
+	projects, err := db.Projects(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range projects {
+		// Projects of the first version of orc have a pattern that hides the workflows.
+		if err := gitx.Exclude(ctx, p.RepoPath, mailbox.Replaced, mailbox.Exclude...); err != nil {
+			slog.Warn("cannot update the git exclude file", "project", p.Name, "error", err)
+		}
+	}
+	workflows := workflow.Library{UserDir: cfg.Workflows.Dir, Defaults: workflow.Defaults{Model: cfg.DefaultModel, PermissionMode: mode,
+		ConductorModel: cfg.Conductor.Model, MaxRevisions: cfg.Conductor.MaxRevisions}}
+	server := api.New(db, runtime, workflows, web.Files())
 	control := loop.New(loop.Config{
 		Tick: cfg.TickInterval, MaxConcurrency: cfg.MaxConcurrency, IdleTimeout: cfg.IdleTimeout,
 		WorktreeDir: filepath.Join(cfg.Home, "worktrees"), PermissionMode: mode,
+		MaxFileSize: int64(cfg.Artifacts.MaxFileSize),
 	}, db, runtime, worker, server.PublishStatus)
 
 	listener, err := net.Listen("tcp", cfg.Addr)
@@ -83,8 +99,9 @@ func Serve(ctx context.Context, cfg config.Config) error {
 	select {
 	case err = <-serveErr:
 	case <-ctx.Done():
-		slog.Info("orc stops; the agents continue in Rex")
+	case <-server.StopRequested():
 	}
+	slog.Info("orc stops; the agents continue in Rex")
 	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

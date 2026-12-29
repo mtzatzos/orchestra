@@ -4,6 +4,7 @@
 |---|---|
 | Status | v0.2: MVP implemented, corrected with the results of the spike ([docs/spike.md](docs/spike.md)) |
 | Date | 2026-12-28 |
+| Later changes | [SPEC-workflows.md](SPEC-workflows.md) adds tasks, workflows and gates. It replaces the parts about worktrees, item states and the database here |
 | Binary / CLI | `orc` |
 
 ## 1. Summary
@@ -80,7 +81,7 @@ Section 18 lists how each of these is expected to slot in later.
                               v      |
   +-----------------------------------------------+
   | Rex server (persistent sessions)              |
-  |   session "orchestra"                         |
+  |   one session for each project                |
   |     block: Claude Code, run 12, worktree A    |
   |     block: Claude Code, run 13, worktree B    |
   +-----------------------------------------------+
@@ -190,7 +191,7 @@ Verified in the spike with Rex server 1.0.1:
 | Type a message | `rex send -s <session> -b <block>` with the text on stdin, then `rex send-key ... enter` |
 | Send a key | `rex send-key -s <session> -b <block> ctrl+c` |
 | Read the screen | `rex capture -s <session> -b <block> --trim --format text` (or `html`) |
-| Stream events | `rex events -s <session> --json` (one JSON object per line) |
+| Stream events | `rex events --all --json` (one JSON object per line) |
 | Close a block | `rex block close <block> -s <session>` |
 
 Exit status 3 means that the target does not exist. Labels are not unique in a session.
@@ -371,7 +372,7 @@ idle_timeout    = "30m"
 
 [rex]
 bin     = "rex"
-session = "orchestra"
+session = ""             # empty: one session for each project, with its name
 command_timeout = "10s"
 
 [worker.claude_code]

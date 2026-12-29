@@ -11,20 +11,33 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mtzatzos/orchestra/internal/domain"
 	"github.com/mtzatzos/orchestra/internal/gitx"
+	"github.com/mtzatzos/orchestra/internal/mailbox"
 	"github.com/mtzatzos/orchestra/internal/store"
+	"github.com/mtzatzos/orchestra/internal/workflow"
 )
 
 // Controller changes the state of runs. The control loop implements it.
 type Controller interface {
 	Reply(ctx context.Context, itemID int64, r domain.Reply) error
 	Cancel(ctx context.Context, itemID int64) error
-	Retry(ctx context.Context, itemID int64) error
+	Retry(ctx context.Context, itemID int64, model string) error
+	Approve(ctx context.Context, itemID int64) error
+	RequestChanges(ctx context.Context, itemID int64, note string) error
+	Expansions(ctx context.Context, itemID int64) ([]domain.Expansion, error)
+	SaveExpansion(ctx context.Context, itemID int64, step string, entries []domain.Entry) error
+	Ask(ctx context.Context, itemID int64, body string) (domain.Question, error)
+	CancelTask(ctx context.Context, taskID int64) error
+	RetryTask(ctx context.Context, taskID int64) error
+	CleanUp(ctx context.Context, taskID int64) error
+	DeleteTask(ctx context.Context, taskID int64, discard bool) error
 	Wake()
 	Status() domain.Status
 }
@@ -36,13 +49,23 @@ type Terminal interface {
 
 // Server is the HTTP side of orc.
 type Server struct {
-	store    *store.Store
-	control  Controller
-	terminal Terminal
-	private  string // git exclude pattern of the worker files
-	ui       fs.FS
-	hub      hub
+	store     *store.Store
+	control   Controller
+	terminal  Terminal
+	workflows workflow.Library
+	ui        fs.FS
+	hub       hub
+	stop      chan struct{} // closed when a client asks the server to stop
+	stopOnce  sync.Once
 }
+
+// Stopping is the answer to a stop request.
+type Stopping struct {
+	PID int `json:"pid"`
+}
+
+// StopRequested is closed when a client asks the server to stop.
+func (s *Server) StopRequested() <-chan struct{} { return s.stop }
 
 // ItemDetail is a work item with all its runs.
 type ItemDetail struct {
@@ -56,10 +79,9 @@ type TerminalContent struct {
 	Content string `json:"content"`
 }
 
-// New makes a server and connects it to the changes of the store. privatePath
-// is hidden from git in each project that is registered.
-func New(s *store.Store, terminal Terminal, privatePath string, ui fs.FS) *Server {
-	srv := &Server{store: s, terminal: terminal, private: privatePath, ui: ui, hub: hub{clients: map[chan []byte]struct{}{}}}
+// New makes a server and connects it to the changes of the store.
+func New(s *store.Store, terminal Terminal, workflows workflow.Library, ui fs.FS) *Server {
+	srv := &Server{stop: make(chan struct{}), store: s, terminal: terminal, workflows: workflows, ui: ui, hub: hub{clients: map[chan []byte]struct{}{}}}
 	s.OnChange(srv.announce)
 	return srv
 }
@@ -68,10 +90,25 @@ func New(s *store.Store, terminal Terminal, privatePath string, ui fs.FS) *Serve
 func (s *Server) PublishStatus(status domain.Status) { s.hub.send("status.updated", status) }
 
 func (s *Server) announce(c store.Change) {
+	if c.Deleted {
+		s.hub.send("task.deleted", map[string]int64{"id": c.TaskID})
+		return
+	}
+	if c.Comment != nil {
+		s.hub.send("comment.updated", c.Comment)
+		return
+	}
+	if c.Question != nil {
+		s.hub.send("question.updated", c.Question)
+		return
+	}
 	item, err := s.store.Item(context.Background(), c.ItemID)
 	if err != nil {
 		slog.Error("cannot announce a change", "item", c.ItemID, "error", err)
 		return
+	}
+	if item.Kind == domain.KindConductor {
+		return // only its decision is of interest, in the timeline of its target
 	}
 	name := "item.updated"
 	if c.Created {
@@ -81,7 +118,19 @@ func (s *Server) announce(c store.Change) {
 	if item.Run != nil {
 		s.hub.send("run.updated", item.Run)
 	}
-	s.hub.send("event.appended", c.Event)
+	if c.Event != nil {
+		s.hub.send("event.appended", c.Event)
+	}
+	task, err := s.taskDetail(context.Background(), c.TaskID)
+	if err != nil {
+		slog.Error("cannot announce a change", "task", c.TaskID, "error", err)
+		return
+	}
+	name = "task.updated"
+	if c.Created {
+		name = "task.created"
+	}
+	s.hub.send(name, task)
 }
 
 // Handler returns the routes. All the requests must come from this machine and
@@ -143,8 +192,19 @@ func (s *Server) Handler(control Controller) http.Handler {
 		return ok, s.control.Cancel(r.Context(), id)
 	}))
 	handle("POST /api/items/{id}/retry", withID(func(r *http.Request, id int64) (any, error) {
-		return ok, s.control.Retry(r.Context(), id)
+		var in struct {
+			Model string `json:"model"`
+		}
+		if err := readOptionalJSON(r, &in); err != nil {
+			return nil, err
+		}
+		return ok, s.control.Retry(r.Context(), id, strings.TrimSpace(in.Model))
 	}))
+	s.taskRoutes(handle)
+	handle("POST /api/stop", func(*http.Request) (any, error) {
+		s.stopOnce.Do(func() { close(s.stop) })
+		return Stopping{PID: os.Getpid()}, nil
+	})
 	mux.Handle("GET /api/stream", &s.hub)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, domain.Errorf(domain.NotFound, "%s %s does not exist", r.Method, r.URL.Path))
@@ -176,7 +236,7 @@ func (s *Server) addProject(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, domain.Errorf(domain.Invalid, "%s", err)
 	}
-	if err := gitx.Exclude(r.Context(), root, s.private); err != nil {
+	if err := gitx.Exclude(r.Context(), root, mailbox.Replaced, mailbox.Exclude...); err != nil {
 		return nil, err
 	}
 	return s.store.AddProject(r.Context(), in.Name, root, in.BaseBranch)
@@ -193,6 +253,12 @@ func (s *Server) addItem(r *http.Request) (any, error) {
 	}
 	if !slices.Contains(status.Modes, in.PermissionMode) {
 		return nil, domain.Errorf(domain.Invalid, "unknown permission mode %q; use one of %s", in.PermissionMode, strings.Join(status.Modes, ", "))
+	}
+	if in.Model == "" {
+		in.Model = s.workflows.Defaults.Model
+	}
+	if strings.TrimSpace(in.Prompt) == "" {
+		return nil, domain.Errorf(domain.Invalid, "the prompt is empty")
 	}
 	item, err := s.store.CreateItem(r.Context(), in)
 	if err == nil {
@@ -276,6 +342,14 @@ func readJSON(r *http.Request, into any) error {
 	return nil
 }
 
+// readOptionalJSON accepts a request without a body.
+func readOptionalJSON(r *http.Request, into any) error {
+	if r.ContentLength == 0 {
+		return nil
+	}
+	return readJSON(r, into)
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -306,7 +380,7 @@ func writeError(w http.ResponseWriter, err error) {
 	switch code {
 	case domain.NotFound:
 		status = http.StatusNotFound
-	case domain.Conflict:
+	case domain.Conflict, domain.Uncommitted:
 		status = http.StatusConflict
 	case domain.Invalid:
 		status = http.StatusBadRequest

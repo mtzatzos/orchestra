@@ -8,6 +8,12 @@ func TestItemMoves(t *testing.T) {
 		{ItemRunning, ItemNeedsInput}: true, {ItemRunning, ItemDone}: true, {ItemRunning, ItemFailed}: true, {ItemRunning, ItemCancelled}: true,
 		{ItemNeedsInput, ItemRunning}: true, {ItemNeedsInput, ItemDone}: true, {ItemNeedsInput, ItemFailed}: true, {ItemNeedsInput, ItemCancelled}: true,
 		{ItemFailed, ItemQueued}: true, {ItemCancelled, ItemQueued}: true,
+		{ItemFailed, ItemBlocked}: true, {ItemCancelled, ItemBlocked}: true,
+		{ItemBlocked, ItemQueued}: true, {ItemBlocked, ItemCancelled}: true,
+		{ItemRunning, ItemAwaitingApproval}: true, {ItemRunning, ItemInReview}: true,
+		{ItemNeedsInput, ItemAwaitingApproval}: true, {ItemNeedsInput, ItemInReview}: true,
+		{ItemAwaitingApproval, ItemRunning}: true, {ItemAwaitingApproval, ItemDone}: true, {ItemAwaitingApproval, ItemCancelled}: true,
+		{ItemInReview, ItemRunning}: true, {ItemInReview, ItemAwaitingApproval}: true, {ItemInReview, ItemDone}: true, {ItemInReview, ItemCancelled}: true,
 	}
 	for _, from := range ItemStates {
 		for _, to := range ItemStates {

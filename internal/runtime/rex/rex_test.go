@@ -2,6 +2,7 @@ package rex
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,13 +37,11 @@ func TestParseEvent(t *testing.T) {
 		{block("child_exited", `{"exit_code":1}`), domain.SignalExited, ""},
 		{block("title_changed", `{"title":"x"}`), "", ""},
 		{`{"type":"session_event","payload":{"event":{"type":"block_closed","payload":{"block_id":"b"}}}}`, domain.SignalExited, ""},
+		{`{"type":"session_destroyed","payload":{"session_id":"s"}}`, "", ""},
 		{`not json`, "", ""},
 	}
 	for _, tt := range tests {
-		s, ended := parseEvent([]byte(tt.line), now)
-		if ended {
-			t.Errorf("%s: ended", tt.line)
-		}
+		s := parseEvent([]byte(tt.line), now)
 		if s == nil {
 			if tt.kind != "" {
 				t.Errorf("%s: no signal", tt.line)
@@ -52,9 +51,6 @@ func TestParseEvent(t *testing.T) {
 		if s.Kind != tt.kind || s.Input != tt.input || s.BlockID != "b" || s.At.IsZero() {
 			t.Errorf("%s: %+v", tt.line, s)
 		}
-	}
-	if _, ended := parseEvent([]byte(`{"type":"session_destroyed","payload":{"session_id":"s"}}`), now); !ended {
-		t.Error("session_destroyed did not end the stream")
 	}
 }
 
@@ -72,7 +68,7 @@ func TestIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	r := New("rex", fmt.Sprintf("orc-test-%d", os.Getpid()), 10*time.Second)
-	if b, err := r.Find(ctx, "x"); err != nil || b != nil {
+	if b, err := r.Find(ctx, runtime.Tab{}, "x"); err != nil || b != nil {
 		t.Fatalf("find without a session: %v %v", b, err)
 	}
 	b, err := r.Start(ctx, runtime.StartSpec{Label: "x", Cwd: t.TempDir(), Argv: []string{"cat"}})
@@ -82,7 +78,7 @@ func TestIntegration(t *testing.T) {
 	defer exec.Command("rex", "kill", b.SessionID).Run()
 	signals := r.Signals(ctx)
 
-	found, err := r.Find(ctx, "x")
+	found, err := r.Find(ctx, runtime.Tab{}, "x")
 	if err != nil || found == nil || *found != b {
 		t.Fatalf("find: %+v %v, want %+v", found, err, b)
 	}
@@ -98,13 +94,13 @@ func TestIntegration(t *testing.T) {
 	if err := r.Press(ctx, b, "ctrl+c"); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case s := <-signals:
-		if s.Kind != domain.SignalExited || s.BlockID != b.BlockID {
-			t.Errorf("signal %+v", s)
+	for s := range signals { // the stream ends with ctx
+		if s.BlockID == b.BlockID && s.Kind == domain.SignalExited {
+			break
 		}
-	case <-time.After(10 * time.Second):
-		t.Error("no exit signal")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("no exit signal")
 	}
 	if s, err := r.Status(ctx, b); err != nil || s.Alive {
 		t.Errorf("status after exit: %+v %v", s, err)
@@ -135,4 +131,127 @@ func eventually(t *testing.T, ok func() bool) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatal("the condition did not become true")
+}
+
+func TestBorders(t *testing.T) {
+	var layout pane
+	text := `{"split":{"direction":"horizontal","before":{"block_id":"a"},"after":{"split":{"direction":"horizontal",
+		"before":{"block_id":"b"},"after":{"split":{"direction":"horizontal","before":{"block_id":"c"},"after":{"block_id":"d"}}}}}}}`
+	if err := json.Unmarshal([]byte(text), &layout); err != nil {
+		t.Fatal(err)
+	}
+	_, got := layout.borders()
+	if want := "[{a b 0.25} {b c 0.3333333333333333} {c d 0.5}]"; fmt.Sprint(got) != want {
+		t.Errorf("%v, want %s", got, want)
+	}
+	if err := json.Unmarshal([]byte(strings.Replace(text, "horizontal", "vertical", 1)), &layout); err != nil {
+		t.Fatal(err)
+	}
+	if _, got := layout.borders(); got != nil {
+		t.Errorf("changed a tab that the user arranged: %v", got)
+	}
+}
+
+// TestTabs uses the real Rex server and a session of its own.
+func TestTabs(t *testing.T) {
+	if _, err := exec.LookPath("rex"); err != nil || os.Getenv("ORCHESTRA_REX_TEST") == "" {
+		t.Skip("set ORCHESTRA_REX_TEST=1 to run this test against the Rex server")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	r := New("rex", fmt.Sprintf("orc-test-tabs-%d", os.Getpid()), 10*time.Second)
+	tab := runtime.Tab{Title: "Task 1: a\ttitle " + strings.Repeat("x", 200)}
+	for i := range 3 {
+		b, err := r.Start(ctx, runtime.StartSpec{Label: fmt.Sprint(i), Cwd: t.TempDir(), Argv: []string{"cat"}, Tab: tab})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			defer exec.Command("rex", "kill", b.SessionID).Run()
+		} else if b.WindowID != tab.Blocks[0].WindowID {
+			t.Errorf("block %d is in a different tab", i)
+		}
+		tab.Blocks = append([]domain.BlockRef{b}, tab.Blocks...)
+	}
+	out, err := r.run(ctx, "", "window", "ls", "-s", tab.Blocks[0].SessionID, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "Task 1: a title xxx") || strings.Count(string(out), "0.3333333") < 3 {
+		t.Errorf("the tab has no title, or the panes are not equal: %s", out)
+	}
+	// The latest pane is gone: the next one goes beside a pane that exists.
+	if err := r.Close(ctx, tab.Blocks[0]); err != nil {
+		t.Fatal(err)
+	}
+	b, err := r.Start(ctx, runtime.StartSpec{Label: "next", Cwd: t.TempDir(), Argv: []string{"cat"}, Tab: tab})
+	if err != nil || b.WindowID != tab.Blocks[1].WindowID {
+		t.Errorf("block %+v %v", b, err)
+	}
+}
+
+// TestSessionOfProject uses the real Rex server and sessions of its own.
+func TestSessionOfProject(t *testing.T) {
+	if _, err := exec.LookPath("rex"); err != nil || os.Getenv("ORCHESTRA_REX_TEST") == "" {
+		t.Skip("set ORCHESTRA_REX_TEST=1 to run this test against the Rex server")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	r := New("rex", "", 10*time.Second)
+	name := fmt.Sprintf("orc Test project %d", os.Getpid())
+	start := func(label string, tab runtime.Tab) domain.BlockRef {
+		t.Helper()
+		b, err := r.Start(ctx, runtime.StartSpec{Label: label, Cwd: t.TempDir(), Argv: []string{"cat"}, Tab: tab})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	signals := r.Signals(ctx) // before the session exists
+	time.Sleep(time.Second)
+
+	// The first task makes the session, and its tab is the only one.
+	first := start("a", runtime.Tab{Session: name, Title: "one"})
+	defer exec.Command("rex", "kill", first.SessionID).Run()
+	if blocks, err := r.blocks(ctx, first.SessionID); err != nil || len(blocks) != 1 || blocks[0].BlockID != first.BlockID {
+		t.Errorf("blocks of the new session: %+v %v", blocks, err)
+	}
+	// The next task uses it, also if the capital letters are different.
+	tab := runtime.Tab{Session: strings.ToUpper(name), Title: "two"}
+	second := start("b", tab)
+	if second.SessionID != first.SessionID || second.WindowID == first.WindowID {
+		t.Errorf("second task %+v, first %+v", second, first)
+	}
+	if b, err := r.Find(ctx, tab, "b"); err != nil || b == nil || *b != second {
+		t.Errorf("find: %+v %v", b, err)
+	}
+	// A task that has a tab stays there, also if it is in a different session.
+	moved := runtime.Tab{Session: name + " other", Blocks: []domain.BlockRef{first}}
+	if b := start("c", moved); b.SessionID != first.SessionID || b.WindowID != first.WindowID {
+		t.Errorf("the task left its tab: %+v", b)
+	}
+	if b, err := r.Find(ctx, moved, "c"); err != nil || b == nil {
+		t.Errorf("find in the old session: %+v %v", b, err)
+	}
+	if err := r.Press(ctx, second, "ctrl+c"); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case s := <-signals:
+			if s.BlockID == second.BlockID && s.Kind == domain.SignalExited {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("no signal from a session that is newer than the stream")
+		}
+	}
+}
+
+func TestSessionLabel(t *testing.T) {
+	for _, tt := range [][3]string{{"", "orc run", "orc run"}, {"all", "orc run", "all"}, {"", "--json", "json"}, {"", "", "orchestra"}} {
+		if got := New("rex", tt[0], time.Second).sessionLabel(runtime.Tab{Session: tt[1]}); got != tt[2] {
+			t.Errorf("%q: %q", tt, got)
+		}
+	}
 }

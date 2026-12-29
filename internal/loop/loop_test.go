@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/mtzatzos/orchestra/internal/domain"
+	"github.com/mtzatzos/orchestra/internal/gitx"
+	"github.com/mtzatzos/orchestra/internal/mailbox"
 	"github.com/mtzatzos/orchestra/internal/runtime"
 	"github.com/mtzatzos/orchestra/internal/store"
 	"github.com/mtzatzos/orchestra/internal/worker/claudecode"
@@ -51,7 +53,7 @@ func (f *fakeRuntime) Start(_ context.Context, spec runtime.StartSpec) (domain.B
 	return domain.BlockRef{SessionID: "s", WindowID: "w", BlockID: id}, nil
 }
 
-func (f *fakeRuntime) Find(_ context.Context, label string) (*domain.BlockRef, error) {
+func (f *fakeRuntime) Find(_ context.Context, _ runtime.Tab, label string) (*domain.BlockRef, error) {
 	defer f.lock()()
 	for id, b := range f.blocks {
 		if b.spec.Label == label {
@@ -113,12 +115,16 @@ type env struct {
 }
 
 func newEnv(t *testing.T) *env {
+	t.Parallel()
 	t.Helper()
 	dir := t.TempDir()
 	e := &env{T: t, ctx: context.Background(), repo: filepath.Join(dir, "repo"),
 		rt: &fakeRuntime{blocks: map[string]*fakeBlock{}, signals: make(chan domain.Signal)}}
 	e.git("", "init", "-q", "-b", "main", e.repo)
 	e.git(e.repo, "commit", "-q", "--allow-empty", "-m", "init")
+	if err := gitx.Exclude(e.ctx, e.repo, mailbox.Replaced, mailbox.Exclude...); err != nil {
+		t.Fatal(err)
+	}
 	s, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -135,7 +141,7 @@ func newEnv(t *testing.T) *env {
 // restart replaces the loop, as after a restart of orc.
 func (e *env) restart() {
 	e.loop = New(Config{Tick: time.Hour, MaxConcurrency: 2, IdleTimeout: 30 * time.Minute,
-		WorktreeDir: filepath.Join(filepath.Dir(e.repo), "wt"), PermissionMode: "manual"},
+		WorktreeDir: filepath.Join(filepath.Dir(e.repo), "wt"), PermissionMode: "manual", MaxFileSize: 1 << 20},
 		e.store, e.rt, claudecode.New("claude"), func(domain.Status) {})
 }
 
@@ -214,7 +220,7 @@ func TestSuccess(t *testing.T) {
 	e.want(b, domain.ItemRunning)
 	e.want(c, domain.ItemQueued) // no capacity
 	spec := e.block(a).spec
-	if spec.Label != "orc-run-1" || spec.Cwd != run.Worktree || run.Branch != "orc/1-first-task" || spec.Argv[2] != "manual" {
+	if spec.Label != "orc-run-1" || spec.Cwd != run.Worktree || run.Branch != "orc/task-1-first-task" || spec.Argv[2] != "manual" {
 		t.Errorf("spec %+v run %+v", spec, run)
 	}
 	e.report(a, domain.SignalIdle, "") // startup, not the end of a turn
@@ -345,16 +351,16 @@ func TestCancelAndRetry(t *testing.T) {
 	if err := e.loop.Cancel(e.ctx, running); domain.CodeOf(err) != domain.Conflict {
 		t.Errorf("second cancel: %v", err)
 	}
-	if err := e.loop.Retry(e.ctx, running); err != nil {
+	if err := e.loop.Retry(e.ctx, running, ""); err != nil {
 		t.Fatal(err)
 	}
 	for range 100 {
-		if e.item(running).State == domain.ItemRunning {
+		if r := e.item(running).Run; r.Attempt == 2 && r.State == domain.RunRunning {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if r := e.want(running, domain.ItemRunning); r.Attempt != 2 || r.Branch != "orc/1-a-2" {
+	if r := e.want(running, domain.ItemRunning); r.Attempt != 2 || r.Branch != "orc/task-1-a" || r.Worktree != run.Worktree {
 		t.Errorf("run %+v", r)
 	}
 }
