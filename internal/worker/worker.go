@@ -17,6 +17,10 @@ type LaunchOptions struct {
 	Message        string // the first message to the agent
 	PermissionMode string
 	Model          string // empty: the default of the program
+	// ReplyFile is a file in the worktree. At the end of each turn, the program
+	// saves a JSON object there, with the last message of the agent in
+	// "last_assistant_message". Empty: the replies are not saved.
+	ReplyFile string
 	// Conductor is true for an agent that only makes a decision. It can read
 	// everything, and it can write only the files that orc reads the decision
 	// from. It never asks for a permission. PermissionMode has no effect.

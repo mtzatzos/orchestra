@@ -234,7 +234,7 @@ func (l *Loop) cancel(ctx context.Context, item domain.Item) (err error) {
 	}
 	run, block := *item.Run, item.Run.Block
 	if block == nil {
-		if block, err = l.runtime.Find(ctx, run.Label); err != nil {
+		if block, err = l.find(ctx, item, run.Label); err != nil {
 			return err
 		}
 	}
@@ -274,37 +274,51 @@ func (l *Loop) RetryTask(ctx context.Context, taskID int64) error {
 	})
 }
 
-// CleanUp closes the terminals of a finished task and removes its worktree.
-// The branch stays.
+// CleanUp closes the terminals of an ended task and removes its worktree. The
+// branch stays.
 func (l *Loop) CleanUp(ctx context.Context, taskID int64) error {
+	return l.do(ctx, func(ctx context.Context) error { return l.cleanUp(ctx, taskID, false) })
+}
+
+// DeleteTask cleans up an ended task and removes it from the database. The
+// branch stays. If discard is false, changes that are not committed stop the
+// deletion with the code domain.Uncommitted, and nothing changes.
+func (l *Loop) DeleteTask(ctx context.Context, taskID int64, discard bool) error {
 	return l.do(ctx, func(ctx context.Context) error {
-		task, err := l.store.Task(ctx, taskID)
-		if err != nil {
+		if err := l.cleanUp(ctx, taskID, discard); err != nil {
 			return err
 		}
-		if task.State != domain.TaskDone && task.State != domain.TaskCancelled {
-			return domain.Errorf(domain.Conflict, "task %d is %s; only a done or cancelled task can be cleaned up", taskID, task.State)
-		}
-		project, err := l.store.Project(ctx, task.ProjectID)
-		if err != nil {
-			return err
-		}
-		if task.Worktree != "" {
-			if err := gitx.RemoveWorktree(ctx, project.RepoPath, task.Worktree); err != nil {
-				return domain.Errorf(domain.Conflict, "the worktree %s was not removed: %s", task.Worktree, err)
-			}
-		}
-		blocks, err := l.store.TaskBlocks(ctx, taskID, domain.KindStep, domain.KindConductor)
-		if err != nil {
-			return err
-		}
-		for _, b := range blocks {
-			if err := l.runtime.Close(ctx, b); err != nil {
-				return err
-			}
-		}
-		return nil
+		return l.store.DeleteTask(ctx, taskID)
 	})
+}
+
+func (l *Loop) cleanUp(ctx context.Context, taskID int64, discard bool) error {
+	task, err := l.store.Task(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if task.State == domain.TaskRunning || task.State == domain.TaskNeedsInput {
+		return domain.Errorf(domain.Conflict, "task %d is active; cancel it first", taskID)
+	}
+	project, err := l.store.Project(ctx, task.ProjectID)
+	if err != nil {
+		return err
+	}
+	if task.Worktree != "" {
+		if err := gitx.RemoveWorktree(ctx, project.RepoPath, task.Worktree, discard); err != nil {
+			return err
+		}
+	}
+	blocks, err := l.store.TaskBlocks(ctx, taskID, domain.KindStep, domain.KindConductor)
+	if err != nil {
+		return err
+	}
+	for _, b := range blocks {
+		if err := l.runtime.Close(ctx, b); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // do runs f in the loop goroutine and waits for it.
@@ -393,8 +407,12 @@ func (l *Loop) reconcile(ctx context.Context, run domain.Run) error {
 	}
 	// Dispatch is synchronous. Thus a run that is still in "starting" here was
 	// interrupted when orc stopped.
+	item, err := l.store.Item(ctx, run.ItemID)
+	if err != nil {
+		return err
+	}
 	if run.State == domain.RunStarting {
-		block, err := l.runtime.Find(ctx, run.Label)
+		block, err := l.find(ctx, item, run.Label)
 		if err != nil {
 			return err
 		}
@@ -402,10 +420,6 @@ func (l *Loop) reconcile(ctx context.Context, run domain.Run) error {
 			return l.dispatch(ctx, run)
 		}
 		return l.store.MoveRun(ctx, run.ID, store.Move{To: domain.RunRunning, Block: block, At: run.StartedAt})
-	}
-	item, err := l.store.Item(ctx, run.ItemID)
-	if err != nil {
-		return err
 	}
 	status, err := l.runtime.Status(ctx, *run.Block)
 	if err != nil {
@@ -515,18 +529,38 @@ func (l *Loop) start(ctx context.Context, run domain.Run) (domain.BlockRef, erro
 	if err := l.store.PlaceRun(ctx, run); err != nil {
 		return none, err
 	}
-	message, err := mailbox.Prepare(run.Worktree, item.Prompt, note)
+	message, err := mailbox.Prepare(run.Worktree, item, note)
 	if err != nil {
 		return none, err
 	}
-	blocks, err := l.store.TaskBlocks(ctx, task.ID, domain.KindStep)
+	tab, err := l.tab(ctx, item)
 	if err != nil {
 		return none, err
 	}
 	l.journal(run, "Step %s started: %s (attempt %d)", item.StepID, item.Title, run.Attempt)
 	return l.runtime.Start(ctx, runtime.StartSpec{Label: run.Label, Cwd: run.Worktree,
-		Argv: l.worker.Command(worker.LaunchOptions{Message: message, PermissionMode: item.PermissionMode, Model: run.Model}),
-		Tab:  runtime.Tab{Title: fmt.Sprintf("Task %d: %s", task.ID, task.Title), Blocks: blocks}})
+		Argv: l.worker.Command(worker.LaunchOptions{Message: message, PermissionMode: item.PermissionMode, Model: run.Model, ReplyFile: mailbox.ReplyFile(run.Label)}),
+		Tab:  tab})
+}
+
+// tab says where the agent of an item goes: in the session of the project, all
+// the steps of a task in one tab, and its conductor in a different one.
+func (l *Loop) tab(ctx context.Context, item domain.Item) (runtime.Tab, error) {
+	title := item.TaskTitle
+	if item.Kind == domain.KindConductor {
+		title = "conductor"
+	}
+	blocks, err := l.store.TaskBlocks(ctx, item.TaskID, item.Kind)
+	return runtime.Tab{Session: item.Project, Title: fmt.Sprintf("Task %d: %s", item.TaskID, title), Blocks: blocks}, err
+}
+
+// find looks for the block of a run whose start was interrupted.
+func (l *Loop) find(ctx context.Context, item domain.Item, label string) (*domain.BlockRef, error) {
+	tab, err := l.tab(ctx, item)
+	if err != nil {
+		return nil, err
+	}
+	return l.runtime.Find(ctx, tab, label)
 }
 
 // --- signals ---

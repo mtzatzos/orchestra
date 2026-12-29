@@ -361,12 +361,21 @@ Delivering a review is safe because the item is `awaiting_approval`, which means
 A question goes to the agent that did the step and does not change the item's state.
 
 - Allowed only while the item is `awaiting_approval`. One question at a time per item.
-- Delivery: Orchestra types "Answer this question by writing .orchestra/answers/<question id>.md. Do not change any other file." followed by the question.
-- While a question is open, the loop does not treat the agent's turn signals as work on the step. When the turn ends it reads the answer file and stores the answer.
+- Delivery: Orchestra types "Answer this question in your last message, completely. Do not change any file." followed by the question.
+- The answer is the last message of the turn. Orchestra starts Claude Code with a `Stop` hook (`--settings`), which saves that message in `.orchestra/replies/<run label>.json`. The settings of the user do not change. Rex has no function that gives the reply.
+- An agent without such a file was started by an earlier version. It gets the instruction to write `.orchestra/answers/<question id>.md`.
+- While a question is open, the loop does not treat the agent's turn signals as work on the step. When the turn ends it reads the answer and stores it. The signal can be faster than the hook, thus the loop waits 3 seconds for the answer.
 - If the artifacts differ from the snapshot after the answer, Orchestra takes a new snapshot as the next round and tells the user that the agent changed files while answering.
-- If no answer file exists when the turn ends, the question is marked unanswered and the terminal capture is offered instead.
+- If there is no answer, the question is marked unanswered and the terminal capture is offered instead.
 
-The worker's allowed tools must cover `.orchestra/answers/` so that the agent can answer without a permission prompt (section 13.3).
+The worker's allowed tools must cover `.orchestra/answers/` so that an agent of an earlier version can answer without a permission prompt (section 13.3).
+
+### 10.6 Open questions of the agent
+
+The prompt of a step with a human gate tells the agent that it can add `questions` to `.orchestra/result.json`: `[{"question": "...", "options": ["<recommended>", "..."]}]`. They do not stop the agent.
+
+- The approval screen shows them. The user selects an option or types an answer. `PUT /api/items/{id}/answer` (`question`, `answer`) saves it as a draft comment with the question as its quote. A new answer replaces the earlier one, and an empty answer removes it.
+- `Request changes` sends the answers with the other comments. The agent then writes the result file again, with only the questions that are still open.
 
 ## 11. The conductor (R3)
 
@@ -729,9 +738,12 @@ Two more decisions of the user:
 
 ### 18.5 Interfaces
 
-- `runtime.StartSpec` has a `Tab` with a title and the known blocks of the tab. The adapter selects the block to split, and gives all the panes the same width.
+- The tabs of a task are in the Rex session with the name of the project. `orc` finds it without regard to capital letters, or makes it. A task that already has a tab stays in its session. `rex.session` in the config file puts all the projects in one session. One event stream (`rex events --all`) covers all the sessions.
+- `runtime.StartSpec` has a `Tab` with a session, a title and the known blocks of the tab. The adapter selects the block to split, and gives all the panes the same width.
 - `worker.LaunchOptions` also has `Message` and `Conductor`. The files in `.orchestra/` belong to the package `mailbox`.
 - More API routes: `POST /api/tasks/{id}/retry`, `POST /api/tasks/{id}/cleanup`, `GET /api/tasks/{id}/events`. More commands: `orc task retry`, `orc task cleanup`.
+- `orc task delete <id>` (`DELETE /api/tasks/{id}?discard=`, event `task.deleted`) removes an ended task from the database, with its terminals and its worktree. Changes that are not committed stop it, unless `--discard` is given. The branch stays. The IDs of deleted tasks and work items are not used again (migration 003, table `last_ids`).
+- `orc stop` (`POST /api/stop`) stops the server and waits until it ended.
 - An unknown model name does not make the start fail. The agent starts, its first turn ends with an error, and the item goes to `needs_input` with the message.
 - Migration 002 first makes a copy of the database: `orc.db.v1.bak`.
 - OpenSpec needs no `command` field: the agent starts its skills from the prompt file. The project must permit the skill and the `openspec` commands in `.claude/settings.json`, or the agent asks for permission.

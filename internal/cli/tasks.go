@@ -63,7 +63,8 @@ func taskCommand(c *client) *cobra.Command {
 	cmd.AddCommand(newTaskCommand(c), listTasksCommand(c), showTaskCommand(c),
 		taskAction(c, "cancel", "Cancel a task and all its active work items"),
 		taskAction(c, "retry", "Queue the failed and cancelled work items of a task again"),
-		taskAction(c, "cleanup", "Close the terminals of a done or cancelled task and remove its worktree"))
+		taskAction(c, "cleanup", "Close the terminals of an ended task and remove its worktree"),
+		deleteTaskCommand(c))
 	return cmd
 }
 
@@ -203,6 +204,22 @@ func taskAction(c *client, name, short string) *cobra.Command {
 		})}
 }
 
+func deleteTaskCommand(c *client) *cobra.Command {
+	var discard bool
+	cmd := &cobra.Command{Use: "delete <id>", Short: "Delete an ended task with its history, terminals and worktree", Args: cobra.ExactArgs(1),
+		Long: "Delete a task that is done, failed or cancelled, with its history, terminals and worktree. The branch and its commits stay.\n" +
+			"If the worktree has changes that are not committed, the task is not deleted, unless you use --discard.",
+		RunE: withID(func(cmd *cobra.Command, id int64, _ []string) error {
+			if err := c.call(cmd.Context(), "DELETE", fmt.Sprintf("/api/tasks/%d?discard=%t", id, discard), nil, nil); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Deleted task %d. Its branch stays.\n", id)
+			return nil
+		})}
+	cmd.Flags().BoolVar(&discard, "discard", false, "also discard changes that are not committed")
+	return cmd
+}
+
 func retryCommand(c *client) *cobra.Command {
 	var model string
 	cmd := &cobra.Command{Use: "retry <id>", Short: "Queue a failed or cancelled work item again", Args: cobra.ExactArgs(1),
@@ -266,7 +283,7 @@ func askCommand(c *client) *cobra.Command {
 						fmt.Fprintln(cmd.OutOrStdout(), q.Answer)
 						return nil
 					case q.State == domain.QuestionUnanswered:
-						return fmt.Errorf("the agent did not write an answer; look at its terminal with: orc logs %d", id)
+						return fmt.Errorf("the agent gave no answer; look at its terminal with: orc logs %d", id)
 					case q.Detail != "" && q.Detail != shown:
 						shown = q.Detail
 						fmt.Fprintf(cmd.ErrOrStderr(), "The agent shows a dialog: %s\nAnswer it with: orc reply %d --key <key>\n", q.Detail, id)

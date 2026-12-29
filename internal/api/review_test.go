@@ -51,8 +51,20 @@ func TestReviewRoutes(t *testing.T) {
 	}
 	move(store.Move{To: domain.RunRunning})
 	check(step{"POST", "/api/items/1/comments", `{"body":"x"}`, 409, "approval"})
-	move(store.Move{To: domain.RunAwaitingApproval, Snapshot: snap("one\ntwo\n")})
+	move(store.Move{To: domain.RunAwaitingApproval, Snapshot: snap("one\ntwo\n"), Result: &domain.Result{Status: "success",
+		Questions: []domain.OpenQuestion{{Question: "Which seed?", Options: []string{"42", "7"}}}}})
 	check(
+		step{"GET", "/api/items/1", "", 200, `"questions":[{"question":"Which seed?","options":["42","7"]}]`},
+		step{"PUT", "/api/items/1/answer", `{"question":"Other?","answer":"42"}`, 400, "did not ask"},
+		step{"PUT", "/api/items/1/answer", `{"question":"Which seed?","answer":"42"}`, 200, "ok"},
+		step{"PUT", "/api/items/1/answer", `{"question":"Which seed?","answer":"my own"}`, 200, "ok"},
+	)
+	if list, err := s.Drafts(ctx, 1); err != nil || len(list) != 1 || list[0].Body != "my own" || list[0].Quote != "Which seed?" {
+		t.Errorf("one answer for each question: %+v %v", list, err)
+	}
+	check(
+		step{"PUT", "/api/items/1/answer", `{"question":"Which seed?","answer":" "}`, 200, "ok"},
+		step{"GET", "/api/items/1/comments", "", 200, "[]"},
 		step{"GET", "/api/items/1/artifacts/1?diff=prev", "", 200, `+one`},
 		step{"POST", "/api/items/1/comments", `{"path":"a.md","line_start":2,"line_end":2,"body":"why"}`, 200, `"quote":"two"`},
 		step{"POST", "/api/items/1/comments", `{"path":"a.md","line_start":1,"line_end":1,"body":"ok"}`, 200, `"state":"draft"`},
@@ -83,4 +95,31 @@ func TestReviewRoutes(t *testing.T) {
 		step{"PATCH", "/api/comments/1", `{"state":"resolved"}`, 200, `"state":"resolved"`},
 		step{"DELETE", "/api/comments/1", "", 409, "draft"},
 	)
+}
+
+func TestStopAndDeleteRoutes(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := &fakeControl{}
+	server := New(s, control, workflow.Library{}, fstest.MapFS{})
+	srv := httptest.NewServer(server.Handler(control))
+	t.Cleanup(func() { srv.Close(); s.Close() })
+	if code, out := call(t, srv, "DELETE", "/api/tasks/1", ""); code != 409 || !strings.Contains(out, `"uncommitted"`) {
+		t.Errorf("%d %s", code, out)
+	}
+	if code, out := call(t, srv, "DELETE", "/api/tasks/1?discard=true", ""); code != 200 {
+		t.Errorf("%d %s", code, out)
+	}
+	for range 2 { // the second request must not fail
+		if code, out := call(t, srv, "POST", "/api/stop", ""); code != 200 || !strings.Contains(out, "pid") {
+			t.Errorf("%d %s", code, out)
+		}
+	}
+	select {
+	case <-server.StopRequested():
+	default:
+		t.Error("no stop was requested")
+	}
 }

@@ -32,6 +32,7 @@ type Change struct {
 	TaskID  int64
 	ItemID  int64
 	Created bool          // the item is new
+	Deleted bool          // the task is gone; only TaskID is set
 	Event   *domain.Event // nil if there is no timeline event
 	// Comment and Question are set, alone, when one of them changed.
 	Comment  *domain.Comment

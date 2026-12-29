@@ -11,9 +11,11 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mtzatzos/orchestra/internal/domain"
 	"github.com/mtzatzos/orchestra/internal/gitx"
@@ -35,6 +37,7 @@ type Controller interface {
 	CancelTask(ctx context.Context, taskID int64) error
 	RetryTask(ctx context.Context, taskID int64) error
 	CleanUp(ctx context.Context, taskID int64) error
+	DeleteTask(ctx context.Context, taskID int64, discard bool) error
 	Wake()
 	Status() domain.Status
 }
@@ -52,7 +55,17 @@ type Server struct {
 	workflows workflow.Library
 	ui        fs.FS
 	hub       hub
+	stop      chan struct{} // closed when a client asks the server to stop
+	stopOnce  sync.Once
 }
+
+// Stopping is the answer to a stop request.
+type Stopping struct {
+	PID int `json:"pid"`
+}
+
+// StopRequested is closed when a client asks the server to stop.
+func (s *Server) StopRequested() <-chan struct{} { return s.stop }
 
 // ItemDetail is a work item with all its runs.
 type ItemDetail struct {
@@ -68,7 +81,7 @@ type TerminalContent struct {
 
 // New makes a server and connects it to the changes of the store.
 func New(s *store.Store, terminal Terminal, workflows workflow.Library, ui fs.FS) *Server {
-	srv := &Server{store: s, terminal: terminal, workflows: workflows, ui: ui, hub: hub{clients: map[chan []byte]struct{}{}}}
+	srv := &Server{stop: make(chan struct{}), store: s, terminal: terminal, workflows: workflows, ui: ui, hub: hub{clients: map[chan []byte]struct{}{}}}
 	s.OnChange(srv.announce)
 	return srv
 }
@@ -77,6 +90,10 @@ func New(s *store.Store, terminal Terminal, workflows workflow.Library, ui fs.FS
 func (s *Server) PublishStatus(status domain.Status) { s.hub.send("status.updated", status) }
 
 func (s *Server) announce(c store.Change) {
+	if c.Deleted {
+		s.hub.send("task.deleted", map[string]int64{"id": c.TaskID})
+		return
+	}
 	if c.Comment != nil {
 		s.hub.send("comment.updated", c.Comment)
 		return
@@ -184,6 +201,10 @@ func (s *Server) Handler(control Controller) http.Handler {
 		return ok, s.control.Retry(r.Context(), id, strings.TrimSpace(in.Model))
 	}))
 	s.taskRoutes(handle)
+	handle("POST /api/stop", func(*http.Request) (any, error) {
+		s.stopOnce.Do(func() { close(s.stop) })
+		return Stopping{PID: os.Getpid()}, nil
+	})
 	mux.Handle("GET /api/stream", &s.hub)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, domain.Errorf(domain.NotFound, "%s %s does not exist", r.Method, r.URL.Path))
@@ -359,7 +380,7 @@ func writeError(w http.ResponseWriter, err error) {
 	switch code {
 	case domain.NotFound:
 		status = http.StatusNotFound
-	case domain.Conflict:
+	case domain.Conflict, domain.Uncommitted:
 		status = http.StatusConflict
 	case domain.Invalid:
 		status = http.StatusBadRequest

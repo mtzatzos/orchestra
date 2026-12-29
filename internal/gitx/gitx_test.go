@@ -63,14 +63,14 @@ func TestWorktree(t *testing.T) {
 		t.Error("took over a branch that contains work")
 	}
 	// After a cleanup, the task gets its own branch back.
-	if err := RemoveWorktree(ctx, repo, wt); err != nil {
+	if err := RemoveWorktree(ctx, repo, wt, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := EnsureWorktree(ctx, repo, wt, "orc/1-x", "main", true); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(wt, "new.txt"), []byte("x"), 0o644)
-	if err := RemoveWorktree(ctx, repo, wt); err == nil {
+	if err := RemoveWorktree(ctx, repo, wt, false); err == nil {
 		t.Error("removed a worktree with changes that are not committed")
 	}
 }

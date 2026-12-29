@@ -25,8 +25,8 @@ func (s *Store) OpenConsultations(ctx context.Context, itemID int64) ([]domain.I
 // Consult puts a conductor item in the queue, to decide about a target.
 func (s *Store) Consult(ctx context.Context, item domain.Item, target domain.Target, model string) error {
 	return s.write(ctx, func(t *tx) error {
-		res, err := t.ExecContext(ctx, `INSERT INTO work_items (task_id, step_id, kind, position, project_id, title, prompt, model, gate, state, priority, permission_mode, source,
-			target_id, target_round, target_asked_at, created_at, updated_at) VALUES (?,?,'conductor',?,?,?,'',?,'none','queued',?,?,?,?,?,?,?,?)`,
+		res, err := t.ExecContext(ctx, `INSERT INTO work_items (id, task_id, step_id, kind, position, project_id, title, prompt, model, gate, state, priority, permission_mode, source,
+			target_id, target_round, target_asked_at, created_at, updated_at) VALUES (`+nextItemID+`,?,?,'conductor',?,?,?,'',?,'none','queued',?,?,?,?,?,?,?,?)`,
 			item.TaskID, item.StepID, item.Position, item.ProjectID, "Conductor: "+item.Title, model, item.Priority, item.PermissionMode, item.Source,
 			target.ItemID, target.Round, askedAt(target), stamp(t.now), stamp(t.now))
 		if err != nil {

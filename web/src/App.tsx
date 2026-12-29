@@ -4,6 +4,7 @@ import { ApprovalScreen } from "./ApprovalScreen";
 import { NewItemDialog, NewTaskDialog, ProjectsDialog } from "./dialogs";
 import { ItemPanel } from "./ItemPanel";
 import { TasksView } from "./TasksView";
+import { type Theme, useTheme } from "./theme";
 import { age, kindLabel, stateLabel, stepOf, useNow } from "./ui";
 
 interface Column {
@@ -45,6 +46,7 @@ const go = (path: string) => (location.hash = `#/${path}`);
 export function App() {
   const connected = useLiveUpdates();
   const { view, id } = useRoute();
+  const [theme, setTheme] = useTheme();
   const [dialog, setDialog] = useState<"item" | "task" | "projects" | null>(null);
 
   return (
@@ -60,6 +62,11 @@ export function App() {
           </a>
         </nav>
         <StatusBar connected={connected} />
+        <select aria-label="Theme" title="Theme" value={theme} onChange={(e) => setTheme(e.target.value as Theme)}>
+          <option value="light dark">System theme</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
         <button onClick={() => setDialog("projects")}>Projects</button>
         <button onClick={() => setDialog("item")}>New item</button>
         <button className="primary" onClick={() => setDialog("task")}>

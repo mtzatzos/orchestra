@@ -16,8 +16,9 @@ type Runtime interface {
 	Ping(ctx context.Context) error
 	// Start runs a program in a new block.
 	Start(ctx context.Context, spec StartSpec) (domain.BlockRef, error)
-	// Find looks for a block by label. It returns nil if there is none.
-	Find(ctx context.Context, label string) (*domain.BlockRef, error)
+	// Find looks for a block by label, in the places where Start puts the blocks
+	// of this tab. It returns nil if there is none.
+	Find(ctx context.Context, tab Tab, label string) (*domain.BlockRef, error)
 	// Status reports whether the program runs, and its last known signal.
 	Status(ctx context.Context, b domain.BlockRef) (Status, error)
 	// Say types a message, which can have many lines, and submits it.
@@ -43,11 +44,15 @@ type StartSpec struct {
 
 // Tab says in which tab of the terminal the block goes.
 type Tab struct {
+	// Session names the session for a new tab. Capital letters make no
+	// difference. If there is no such session, the runtime makes it.
+	Session string
 	// Title names a new tab.
 	Title string
 	// Blocks are the known blocks of the tab, latest first. The new block goes
 	// on the right side of the first one that still exists, and all the panes
 	// get the same width. If none exists, the block gets a new tab.
+	// A tab stays in its session, also if that is not the one named above.
 	Blocks []domain.BlockRef
 }
 

@@ -2,6 +2,8 @@
 package claudecode
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/mtzatzos/orchestra/internal/mailbox"
@@ -31,10 +33,23 @@ func (w Worker) Command(o worker.LaunchOptions) []string {
 		argv = []string{w.bin, "--permission-mode", "dontAsk", "--strict-mcp-config", "--tools=Read,Glob,Grep,Write",
 			"--allowedTools=Read,Glob,Grep," + edits(mailbox.Decidable)}
 	}
+	if o.ReplyFile != "" {
+		argv = append(argv, "--settings", saveReplies(o.ReplyFile))
+	}
 	if o.Model != "" {
 		argv = append(argv, "--model", o.Model)
 	}
 	return append(argv, o.Message)
+}
+
+// saveReplies gives settings with a hook. Claude Code adds them to the settings
+// of the user, and gives the hook the last message on stdin.
+func saveReplies(file string) string {
+	type object = map[string]any
+	command := fmt.Sprintf(`f="$CLAUDE_PROJECT_DIR/%s"; mkdir -p "${f%%/*}" && cat > "$f.tmp" && mv "$f.tmp" "$f"`, file)
+	hook := object{"hooks": []object{{"type": "command", "command": command}}}
+	settings, _ := json.Marshal(object{"hooks": object{"Stop": []object{hook}}}) // strings always have a JSON form
+	return string(settings)
 }
 
 func edits(patterns []string) string {

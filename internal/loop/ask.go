@@ -15,6 +15,10 @@ import (
 // answerStart is the time in which an agent must start to work on a question.
 const answerStart = time.Minute
 
+// answerDelay is the time in which the answer must arrive after the turn ended.
+// The signal of the runtime can be faster than the file with the reply.
+var answerDelay = 3 * time.Second
+
 // Ask sends a question to the agent of a round that waits for approval. The
 // answer arrives later in the store. The state of the item does not change.
 func (l *Loop) Ask(ctx context.Context, itemID int64, body string) (question domain.Question, err error) {
@@ -37,7 +41,7 @@ func (l *Loop) Ask(ctx context.Context, itemID int64, body string) (question dom
 		if question, err = l.store.AddQuestion(ctx, itemID, body); err != nil {
 			return err
 		}
-		message, err := mailbox.Question(item.Run.Worktree, question.ID, body)
+		message, err := mailbox.Question(item.Run.Worktree, item.Run.Label, question.ID, body)
 		if err == nil {
 			_, err = l.tell(ctx, item, message)
 		}
@@ -104,9 +108,12 @@ func (l *Loop) applyAtGate(ctx context.Context, run domain.Run, s domain.Signal)
 	}
 	why := "The agent changed files after this round ended"
 	if q != nil {
-		answer, err := mailbox.Answer(run.Worktree, q.ID)
+		answer, err := mailbox.Answer(run.Worktree, run.Label, q.ID)
 		if err != nil {
 			slog.Warn("cannot read an answer", "question", q.ID, "error", err)
+		}
+		if answer == "" && s.Kind != domain.SignalExited && time.Since(s.At) < answerDelay {
+			return nil // reconcileGate looks again
 		}
 		state := domain.QuestionAnswered
 		if answer == "" {

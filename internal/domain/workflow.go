@@ -180,7 +180,7 @@ type Comment struct {
 	Path      string       `json:"path"`
 	LineStart int          `json:"line_start"`
 	LineEnd   int          `json:"line_end"`
-	Quote     string       `json:"quote"` // the text of the lines
+	Quote     string       `json:"quote"` // the text of the lines, or the question that a comment without a path answers
 	Body      string       `json:"body"`
 	Author    string       `json:"author"` // "user" or "conductor"
 	State     CommentState `json:"state"`

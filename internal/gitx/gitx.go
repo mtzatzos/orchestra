@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/mtzatzos/orchestra/internal/domain"
 )
 
 // Root returns the top directory of the repository that contains path. It
@@ -85,14 +87,23 @@ func EnsureWorktree(ctx context.Context, repo, path, branch, base string, ours b
 	return err
 }
 
-// RemoveWorktree removes a worktree and keeps its branch. It fails if the
-// worktree contains changes that are not committed.
-func RemoveWorktree(ctx context.Context, repo, path string) error {
+// RemoveWorktree removes a worktree and keeps its branch. If the worktree
+// contains changes that are not committed, it fails with the code
+// domain.Uncommitted, or discards them if discard is true.
+func RemoveWorktree(ctx context.Context, repo, path string, discard bool) error {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		_, err := git(ctx, repo, "worktree", "prune")
 		return err
 	}
-	_, err := git(ctx, repo, "worktree", "remove", path)
+	args := []string{"worktree", "remove", path}
+	if discard {
+		args = []string{"worktree", "remove", "--force", path}
+	} else if changed, err := git(ctx, path, "status", "--porcelain"); err != nil {
+		return err
+	} else if changed != "" {
+		return domain.Errorf(domain.Uncommitted, "the worktree %s has %d changes that are not committed", path, strings.Count(changed, "\n")+1)
+	}
+	_, err := git(ctx, repo, args...)
 	return err
 }
 

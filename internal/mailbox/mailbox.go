@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,16 +47,30 @@ const footer = `
   {"status": "success" | "failed", "summary": "<what you did or why it failed>"}
 `
 
+// questions follows the footer if a human reviews the step.
+const questions = `- A human reviews this step. If you have questions that do not stop your work, add
+  them to the result file as one more field:
+  "questions": [{"question": "<the question, clear without other text>", "options": ["<the answer that you recommend>", "<a different answer>"]}]
+  Give 2 to 4 short options where possible. The human selects one or writes a
+  different answer, and you get it in the review. Then write the result file again
+  with only the questions that are still open.
+`
+
 // Prepare writes the prompt of a step and removes the result of an earlier
 // agent. It returns the first message for the agent. note can be empty.
-func Prepare(dir, prompt, note string) (message string, err error) {
+func Prepare(dir string, item domain.Item, note string) (message string, err error) {
 	if err := clearResult(dir); err != nil {
 		return "", err
 	}
+	prompt := item.Prompt
 	if note != "" {
 		prompt += "\n\n## Note\n\n" + note
 	}
-	return "Read " + promptFile + " and carry out the task described there.", write(dir, promptFile, prompt+footer)
+	prompt += footer
+	if item.Gate == domain.GateHuman {
+		prompt += questions
+	}
+	return "Read " + promptFile + " and carry out the task described there.", write(dir, promptFile, prompt)
 }
 
 func clearResult(dir string) error {
@@ -75,6 +90,7 @@ func Result(dir string) (*domain.Result, error) {
 	if r.Status != "success" && r.Status != "failed" {
 		return nil, fmt.Errorf("%s has an unknown status %q", resultFile, r.Status)
 	}
+	r.Questions = slices.DeleteFunc(r.Questions, func(q domain.OpenQuestion) bool { return strings.TrimSpace(q.Question) == "" })
 	return &r, nil
 }
 
@@ -86,16 +102,14 @@ func Review(dir string, round int, comments []domain.Comment) (message string, e
 	for i, c := range comments {
 		fmt.Fprintf(&b, "\n## Comment %d\n\n", i+1)
 		switch {
+		case c.Path == "" && c.Quote != "":
+			b.WriteString("The answer to your question:\n\n" + quoted(c.Quote))
 		case c.Path == "":
 			b.WriteString("General comment.\n\n")
 		case c.LineStart == 0:
 			fmt.Fprintf(&b, "File: %s\n\n", c.Path)
 		default:
-			fmt.Fprintf(&b, "File: %s, lines %d to %d:\n\n", c.Path, c.LineStart, c.LineEnd)
-			for line := range strings.Lines(c.Quote) {
-				b.WriteString("> " + strings.TrimSuffix(line, "\n") + "\n")
-			}
-			b.WriteString("\n")
+			fmt.Fprintf(&b, "File: %s, lines %d to %d:\n\n%s", c.Path, c.LineStart, c.LineEnd, quoted(c.Quote))
 		}
 		b.WriteString(c.Body + "\n")
 	}
@@ -107,6 +121,14 @@ func Review(dir string, round int, comments []domain.Comment) (message string, e
 		return "", err
 	}
 	return "Read " + name + ", address every comment, then write the result file again.", nil
+}
+
+func quoted(text string) string {
+	var b strings.Builder
+	for line := range strings.Lines(text) {
+		b.WriteString("> " + strings.TrimSuffix(line, "\n") + "\n")
+	}
+	return b.String() + "\n"
 }
 
 // Journal appends one line to the journal of the task. The conductor and the
@@ -149,9 +171,20 @@ func readJSON(dir, name string, into any) (found bool, err error) {
 
 func answerFile(id int64) string { return fmt.Sprintf("%s/answers/%d.md", dirName, id) }
 
-// Question gives the message that asks the agent something. The agent answers
-// in a file.
-func Question(dir string, id int64, body string) (message string, err error) {
+// ReplyFile is the file with the last reply of an agent. The agent program
+// writes it at the end of each turn, and the agent does not know about it. The
+// name of the agent keeps the replies apart, because the agents of a task share
+// a worktree.
+func ReplyFile(agent string) string { return dirName + "/replies/" + agent + ".json" }
+
+// Question gives the message that asks an agent something. An agent that an
+// earlier version of orc started does not save its replies. It must write its
+// answer in a file.
+func Question(dir, agent string, id int64, body string) (message string, err error) {
+	if _, err := os.Stat(filepath.Join(dir, ReplyFile(agent))); err == nil {
+		// An empty file says that the reply to this question did not come yet.
+		return "Answer this question in your last message, completely. Do not change any file.\n\n" + body, write(dir, ReplyFile(agent), "")
+	}
 	// The agent must not have to make the directory.
 	if err := os.MkdirAll(filepath.Join(dir, dirName, "answers"), 0o755); err != nil {
 		return "", err
@@ -159,9 +192,20 @@ func Question(dir string, id int64, body string) (message string, err error) {
 	return "Answer this question by writing " + answerFile(id) + " with the Write tool. Do not change any other file.\n\n" + body, nil
 }
 
-// Answer reads the answer to a question. It is empty if there is none.
-func Answer(dir string, id int64) (string, error) {
-	text, err := os.ReadFile(filepath.Join(dir, answerFile(id)))
+// Answer reads the answer to the last question. It is empty if there is none.
+func Answer(dir, agent string, id int64) (string, error) {
+	text, err := os.ReadFile(filepath.Join(dir, ReplyFile(agent)))
+	if err == nil {
+		if len(text) == 0 {
+			return "", nil
+		}
+		var reply struct {
+			Text string `json:"last_assistant_message"`
+		}
+		err = json.Unmarshal(text, &reply)
+		return strings.TrimSpace(reply.Text), err
+	}
+	text, err = os.ReadFile(filepath.Join(dir, answerFile(id)))
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil
 	}

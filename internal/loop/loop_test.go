@@ -53,7 +53,7 @@ func (f *fakeRuntime) Start(_ context.Context, spec runtime.StartSpec) (domain.B
 	return domain.BlockRef{SessionID: "s", WindowID: "w", BlockID: id}, nil
 }
 
-func (f *fakeRuntime) Find(_ context.Context, label string) (*domain.BlockRef, error) {
+func (f *fakeRuntime) Find(_ context.Context, _ runtime.Tab, label string) (*domain.BlockRef, error) {
 	defer f.lock()()
 	for id, b := range f.blocks {
 		if b.spec.Label == label {

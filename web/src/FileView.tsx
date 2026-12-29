@@ -1,8 +1,9 @@
 import { useMutation } from "@tanstack/react-query";
-import { type FormEvent, Fragment, type MouseEvent, type ReactNode, useState } from "react";
+import { createContext, type FormEvent, Fragment, type MouseEvent, type ReactNode, useContext, useState } from "react";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, type Comment, type NewComment } from "./api";
+import { threads } from "./threads";
 
 export interface Range {
   start: number;
@@ -99,52 +100,49 @@ function CommentsAt({ line, range, onClose, ...props }: CommentProps & { line: n
   );
 }
 
-const blocks = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "pre", "blockquote", "table"] as const;
+/** Shows the comments of a line at the place that the plugin "threads" found. */
+const ThreadOfLine = createContext<(line: number) => ReactNode>(() => null);
 
-/** Each block keeps the lines of its source, so that a click can start a comment. */
-const components: Components = {
-  ...Object.fromEntries(
-    blocks.map((Tag) => [
-      Tag,
-      ({ node, ...props }: ExtraProps & { children?: ReactNode }) => (
-        <Tag {...props} data-start={node?.position?.start.line} data-end={node?.position?.end.line} />
-      ),
-    ]),
-  ),
+const components = {
   a: ({ node: _, ...props }) => <a {...props} target="_blank" rel="noreferrer" />,
-};
+  "comment-thread": ({ node }: ExtraProps) => useContext(ThreadOfLine)(Number(node?.properties.dataLine)),
+} as Components;
 
-/** Markdown as a page. HTML in the source is shown as text. */
+/** A Markdown text of an agent, without comments. */
+export function Page({ text }: { text: string }) {
+  return (
+    <div className="markdown">
+      <Markdown remarkPlugins={[remarkGfm]} components={components}>
+        {text}
+      </Markdown>
+    </div>
+  );
+}
+
+/** Markdown as a page. A click on a block starts a comment. HTML in the source is shown as text. */
 export function RenderedView({ text, ...props }: CommentProps & { text: string }) {
   const [range, setRange] = useState<Range | null>(null);
   const onClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement;
-    if (!props.open || target.closest("a") || getSelection()?.toString()) return;
+    if (!props.open || target.closest("a, .thread") || getSelection()?.toString()) return;
     const block = target.closest<HTMLElement>("[data-start]");
     if (block) setRange({ start: Number(block.dataset.start), end: Number(block.dataset.end) });
   };
-  const here = props.comments.filter((c) => c.path === props.path);
+  const lines = props.comments.filter((c) => c.path === props.path && c.line_end > 0).map((c) => c.line_end);
+  if (range) lines.push(range.end);
   return (
-    <>
-      {(range || here.length > 0) && (
-        <div className="thread">
-          {range && <CommentForm item={props.item} at={{ path: props.path, line_start: range.start, line_end: range.end }} onClose={() => setRange(null)} />}
-          {here.map((c) => (
-            <CommentCard key={c.id} comment={c} />
-          ))}
-        </div>
-      )}
+    <ThreadOfLine value={(line) => <CommentsAt key={line} line={line} range={range} onClose={() => setRange(null)} {...props} />}>
       <article className={props.open ? "markdown commentable" : "markdown"} onClick={onClick}>
-        <Markdown remarkPlugins={[remarkGfm]} components={components}>
+        <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[[threads, { lines, selected: range }]]} components={components}>
           {text}
         </Markdown>
       </article>
-    </>
+    </ThreadOfLine>
   );
 }
 
-const place = (c: { path: string; line_start: number; line_end: number }) => {
-  if (!c.path) return "General";
+const place = (c: { path: string; line_start: number; line_end: number; quote?: string }) => {
+  if (!c.path) return c.quote ? "Answer" : "General";
   if (!c.line_start) return c.path;
   return `${c.path}, ${c.line_start === c.line_end ? `line ${c.line_start}` : `lines ${c.line_start} to ${c.line_end}`}`;
 };

@@ -34,7 +34,9 @@ type Config struct {
 		MaxFileSize Size `toml:"max_file_size"`
 	} `toml:"artifacts"`
 	Rex struct {
-		Bin            string        `toml:"bin"`
+		Bin string `toml:"bin"`
+		// Session holds the tabs of all the projects. If it is empty, each
+		// project has a session with its own name.
 		Session        string        `toml:"session"`
 		CommandTimeout time.Duration `toml:"command_timeout"`
 	} `toml:"rex"`
@@ -74,7 +76,7 @@ func Load() (Config, error) {
 	var c Config
 	c.Addr = "127.0.0.1:7433"
 	c.TickInterval, c.MaxConcurrency, c.IdleTimeout = 5*time.Second, 2, 30*time.Minute
-	c.Rex.Bin, c.Rex.Session, c.Rex.CommandTimeout = "rex", "orchestra", 10*time.Second
+	c.Rex.Bin, c.Rex.CommandTimeout = "rex", 10*time.Second
 	c.Worker.ClaudeCode.Bin, c.Worker.ClaudeCode.DefaultPermissionMode = "claude", "manual"
 	c.Conductor.MaxRevisions, c.Artifacts.MaxFileSize = 2, 1<<20
 

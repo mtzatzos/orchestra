@@ -123,13 +123,13 @@ func (l *Loop) startConductor(ctx context.Context, run domain.Run) (domain.Block
 	if err != nil {
 		return none, err
 	}
-	blocks, err := l.store.TaskBlocks(ctx, task.ID, domain.KindConductor)
+	tab, err := l.tab(ctx, conductor)
 	if err != nil {
 		return none, err
 	}
 	return l.runtime.Start(ctx, runtime.StartSpec{Label: run.Label, Cwd: task.Worktree,
 		Argv: l.worker.Command(worker.LaunchOptions{Message: message, Model: run.Model, Conductor: true}),
-		Tab:  runtime.Tab{Title: fmt.Sprintf("Task %d: conductor", task.ID), Blocks: blocks}})
+		Tab:  tab})
 }
 
 func (l *Loop) reconcileConductor(ctx context.Context, conductor domain.Item, status runtime.Status) error {

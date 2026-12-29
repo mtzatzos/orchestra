@@ -73,6 +73,21 @@ func (s *Store) AddDraft(ctx context.Context, c domain.Comment) (domain.Comment,
 	return c, err
 }
 
+// SaveAnswer keeps one draft for each question of the agent: the text replaces
+// an earlier answer, and an empty text removes it. The comment has the question
+// as its quote.
+func (s *Store) SaveAnswer(ctx context.Context, c domain.Comment) error {
+	c.Body, c.State = strings.TrimSpace(c.Body), domain.CommentDraft
+	return s.write(ctx, func(t *tx) error {
+		_, err := t.ExecContext(ctx, `DELETE FROM comments WHERE work_item_id = ? AND state = 'draft' AND path = '' AND quote = ?`, c.ItemID, c.Quote)
+		if err == nil && c.Body != "" {
+			err = t.addComment(&c)
+		}
+		t.changes = append(t.changes, Change{ItemID: c.ItemID, Comment: &c})
+		return err
+	})
+}
+
 // EditComment changes the text of a draft.
 func (s *Store) EditComment(ctx context.Context, id int64, body string) (domain.Comment, error) {
 	if body = strings.TrimSpace(body); body == "" {

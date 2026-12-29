@@ -108,6 +108,10 @@ func (s *Server) taskRoutes(handle func(string, func(*http.Request) (any, error)
 	handle("POST /api/tasks/{id}/retry", action(func(ctx context.Context, id int64) error { return s.control.RetryTask(ctx, id) }))
 	handle("POST /api/tasks/{id}/cleanup", action(func(ctx context.Context, id int64) error { return s.control.CleanUp(ctx, id) }))
 
+	handle("DELETE /api/tasks/{id}", withID(func(r *http.Request, id int64) (any, error) {
+		return ok, s.control.DeleteTask(r.Context(), id, r.FormValue("discard") == "true")
+	}))
+
 	handle("GET /api/items/{id}/artifacts", s.withRound(func(r *http.Request, id int64, round int) (any, error) {
 		artifacts, err := s.store.Artifacts(r.Context(), id, round)
 		for i := range artifacts {
@@ -122,6 +126,7 @@ func (s *Server) taskRoutes(handle func(string, func(*http.Request) (any, error)
 	}))
 	handle("GET /api/items/{id}/comments", withID(s.comments))
 	handle("POST /api/items/{id}/comments", withID(s.addComment))
+	handle("PUT /api/items/{id}/answer", withID(func(r *http.Request, id int64) (any, error) { return ok, s.saveAnswer(r, id) }))
 	handle("PATCH /api/comments/{id}", withID(func(r *http.Request, id int64) (any, error) {
 		var in struct {
 			Body  *string             `json:"body"`
@@ -275,12 +280,9 @@ func (s *Server) addComment(r *http.Request, id int64) (any, error) {
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	item, err := s.store.Item(r.Context(), id)
+	item, err := s.inApproval(r.Context(), id)
 	if err != nil {
 		return nil, err
-	}
-	if item.State != domain.ItemAwaitingApproval {
-		return nil, domain.Errorf(domain.Conflict, "work item %d does not wait for approval; its state is %s", id, item.State)
 	}
 	round, err := s.round(r.Context(), id, item.Run.Round)
 	if err != nil {
@@ -292,6 +294,33 @@ func (s *Server) addComment(r *http.Request, id int64) (any, error) {
 	}
 	return s.store.AddDraft(r.Context(), domain.Comment{ItemID: id, Round: item.Run.Round, Path: in.Path,
 		LineStart: in.LineStart, LineEnd: in.LineEnd, Quote: quote, Body: in.Body, Author: "user"})
+}
+
+func (s *Server) inApproval(ctx context.Context, id int64) (domain.Item, error) {
+	item, err := s.store.Item(ctx, id)
+	if err == nil && item.State != domain.ItemAwaitingApproval {
+		err = domain.Errorf(domain.Conflict, "work item %d does not wait for approval; its state is %s", id, item.State)
+	}
+	return item, err
+}
+
+// saveAnswer keeps the answer to a question that the agent asked in its result.
+func (s *Server) saveAnswer(r *http.Request, id int64) error {
+	var in struct {
+		Question string `json:"question"`
+		Answer   string `json:"answer"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	item, err := s.inApproval(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	if item.Run.Result == nil || !slices.ContainsFunc(item.Run.Result.Questions, func(q domain.OpenQuestion) bool { return q.Question == in.Question }) {
+		return domain.Errorf(domain.Invalid, "the agent did not ask this question in round %d", item.Run.Round)
+	}
+	return s.store.SaveAnswer(r.Context(), domain.Comment{ItemID: id, Round: item.Run.Round, Quote: in.Question, Body: in.Answer, Author: "user"})
 }
 
 func (s *Server) taskDetail(ctx context.Context, id int64) (TaskDetail, error) {

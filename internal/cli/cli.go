@@ -52,7 +52,7 @@ func New() *cobra.Command {
 	}
 	root.PersistentFlags().StringVar(&addr, "addr", "", "address of the orc server (default 127.0.0.1:7433)")
 	root.AddCommand(
-		serveCommand(&cfg), projectCommand(&c), addCommand(&c), listCommand(&c), showCommand(&c), logsCommand(&c), replyCommand(&c),
+		serveCommand(&cfg), stopCommand(&c), projectCommand(&c), addCommand(&c), listCommand(&c), showCommand(&c), logsCommand(&c), replyCommand(&c),
 		actionCommand(&c, "cancel", "Stop the agent of a work item, or remove the item from the queue"),
 		retryCommand(&c), taskCommand(&c), workflowCommand(&c), artifactsCommand(&c),
 		actionCommand(&c, "approve", "Approve the round of a work item that waits for approval"), requestChangesCommand(&c), askCommand(&c),
@@ -279,6 +279,14 @@ func showCommand(c *client) *cobra.Command {
 					{"Error", r.Error}, {"Branch", r.Branch}, {"Commits", commits(r)}, {"Worktree", r.Worktree}} {
 					if line[1] != "" {
 						fmt.Fprintf(w, "  %-10s %s\n", line[0], line[1])
+					}
+				}
+			}
+			if out.State == domain.ItemAwaitingApproval && out.Run != nil && out.Run.Result != nil {
+				for i, q := range out.Run.Result.Questions {
+					fmt.Fprintf(w, "\nQuestion %d: %s\n", i+1, q.Question)
+					for _, o := range q.Options {
+						fmt.Fprintf(w, "  - %s\n", o)
 					}
 				}
 			}

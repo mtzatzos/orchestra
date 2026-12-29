@@ -1,6 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
-import { api, type Item, type Step, type Task, useTaskEvents, useTasks } from "./api";
+import { api, ApiError, type Item, type Step, type Task, useTaskEvents, useTasks } from "./api";
 import { EventList } from "./ItemPanel";
 import { age, stateLabel, useNow } from "./ui";
 
@@ -32,7 +32,12 @@ export function TasksView({ selected }: { selected: number | null }) {
 function TaskRow({ task, open }: { task: Task; open: boolean }) {
   const now = useNow();
   const action = useMutation({ mutationFn: (name: "cancel" | "retry" | "cleanup") => api.taskAction(task.id, name) });
-  const ended = task.state === "done" || task.state === "cancelled";
+  const remove = useMutation({
+    mutationFn: (discard: boolean) => api.deleteTask(task.id, discard),
+    onSuccess: () => open && (location.hash = "#/tasks"),
+  });
+  const mustDiscard = remove.error instanceof ApiError && remove.error.code === "uncommitted";
+  const active = task.state === "running" || task.state === "needs_input";
   const canRetry = task.items.some((i) => i.state === "failed" || i.state === "cancelled");
   return (
     <section className="task" aria-label={task.title}>
@@ -50,12 +55,12 @@ function TaskRow({ task, open }: { task: Task; open: boolean }) {
               Retry
             </button>
           )}
-          {!ended && (
+          {active && (
             <button disabled={action.isPending} onClick={() => action.mutate("cancel")}>
               Cancel task
             </button>
           )}
-          {ended && open && task.worktree_path && (
+          {!active && open && task.worktree_path && (
             <button
               disabled={action.isPending}
               onClick={() => confirm("Close the terminals of this task and remove its worktree? The branch stays.") && action.mutate("cleanup")}
@@ -63,9 +68,27 @@ function TaskRow({ task, open }: { task: Task; open: boolean }) {
               Clean up
             </button>
           )}
+          {!active && open && (
+            <button
+              disabled={remove.isPending}
+              onClick={() => confirm("Delete this task with its history, terminals and worktree? The branch stays.") && remove.mutate(false)}
+            >
+              Delete
+            </button>
+          )}
         </span>
       </div>
       {action.error && <p className="error">{action.error.message}</p>}
+      {remove.error && (
+        <p className="error">
+          {remove.error.message}{" "}
+          {mustDiscard && (
+            <button disabled={remove.isPending} onClick={() => remove.mutate(true)}>
+              Discard the changes and delete
+            </button>
+          )}
+        </p>
+      )}
       <ol className="pipeline">
         {task.workflow.steps.map((step) => (
           <StepColumn key={step.id} step={step} items={task.items.filter((i) => i.step_id === step.id)} />

@@ -42,9 +42,15 @@ func (f *fakeControl) SaveExpansion(context.Context, int64, string, []domain.Ent
 	return nil
 }
 func (f *fakeControl) CancelTask(context.Context, int64) error { return nil }
-func (f *fakeControl) RetryTask(context.Context, int64) error  { return nil }
-func (f *fakeControl) CleanUp(context.Context, int64) error    { return nil }
-func (f *fakeControl) Wake()                                   { f.wakes++ }
+func (f *fakeControl) DeleteTask(_ context.Context, _ int64, discard bool) error {
+	if !discard {
+		return domain.Errorf(domain.Uncommitted, "not committed")
+	}
+	return nil
+}
+func (f *fakeControl) RetryTask(context.Context, int64) error { return nil }
+func (f *fakeControl) CleanUp(context.Context, int64) error   { return nil }
+func (f *fakeControl) Wake()                                  { f.wakes++ }
 func (f *fakeControl) Status() domain.Status {
 	return domain.Status{Modes: []string{"manual", "plan"}, PermissionMode: "manual"}
 }

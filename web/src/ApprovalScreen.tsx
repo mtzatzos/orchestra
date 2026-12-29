@@ -1,7 +1,8 @@
 import { useMutation } from "@tanstack/react-query";
-import { type FormEvent, useState } from "react";
-import { api, type Comment, type Entry, type ItemDetail, useArtifact, useArtifacts, useChanges, useComments, useExpansions, useItem, useQuestions, useTerminal } from "./api";
-import { CommentCard, LineView, linesOfPatch, linesOfText, RenderedView } from "./FileView";
+import { type FormEvent, useRef, useState } from "react";
+import { api, type Comment, type Entry, type ItemDetail, type OpenQuestion, useArtifact, useArtifacts, useChanges, useComments, useExpansions, useItem, useQuestions, useTerminal } from "./api";
+import { CommentCard, LineView, linesOfPatch, linesOfText, Page, RenderedView } from "./FileView";
+import { Panes } from "./Panes";
 import { stateLabel, stepOf } from "./ui";
 
 /** What is selected in the first column. */
@@ -17,7 +18,9 @@ export function ApprovalScreen({ id }: { id: number }) {
 function Review({ item, round }: { item: ItemDetail; round: number }) {
   const artifacts = useArtifacts(item.id, round);
   const changes = useChanges(item.id, round);
-  const comments = useComments(item.id).data ?? [];
+  const { data: loaded } = useComments(item.id);
+  const comments = loaded ?? [];
+  const asked = useQuestions(item.id).data ?? [];
   const [chosen, setChosen] = useState<Selection>(null);
   const first = artifacts.data?.artifacts[0];
   const firstChange = changes.data?.files[0];
@@ -26,38 +29,62 @@ function Review({ item, round }: { item: ItemDetail; round: number }) {
   const isOpen = item.state === "awaiting_approval";
   // The line numbers of an earlier round do not agree with this one.
   const current = comments.filter((c) => c.round === round);
+  const questions = (isOpen && item.run?.result?.questions) || [];
   const isArtifact = (path: string) => artifacts.data?.artifacts.some((a) => a.path === path);
   return (
-    <main className="review">
-      <nav className="files" aria-label="Files">
-        <h3>Artifacts of round {round}</h3>
-        {artifacts.data?.artifacts.length === 0 && <p className="meta">No artifacts changed.</p>}
-        {artifacts.data?.artifacts.map((a) => (
-          <button key={a.id} aria-pressed={selection !== null && "artifact" in selection && selection.artifact === a.id} onClick={() => setChosen({ artifact: a.id })}>
-            {a.path} <Count comments={comments} path={a.path} />
-          </button>
-        ))}
-        <h3>Code change</h3>
-        {changes.data?.files.length === 0 && <p className="meta">No files changed.</p>}
-        {changes.data?.files.map((f) => (
-          <button key={f.path} aria-pressed={change === f} onClick={() => setChosen({ change: f.path })}>
-            {f.path} <span className="meta">{f.status}</span> {!isArtifact(f.path) && <Count comments={comments} path={f.path} />}
-          </button>
-        ))}
-      </nav>
-      <section className="preview" aria-label="Preview">
-        {selection && "artifact" in selection && <ArtifactPreview key={selection.artifact} item={item.id} artifact={selection.artifact} comments={current} open={isOpen} />}
-        {change &&
-          (change.patch === null ? (
-            <p className="meta">This file is binary or too large to show.</p>
-          ) : (
-            <LineView key={change.path} lines={linesOfPatch(change.patch)} item={item.id} path={change.path} comments={current} open={isOpen && change.status !== "deleted"} />
-          ))}
-      </section>
-      <Decision item={item} round={round} comments={comments} />
-    </main>
+    <Panes
+      name="review"
+      left={[
+        {
+          id: "files",
+          label: "Files",
+          width: 220,
+          content: (
+            <nav className="files">
+              <h3>Artifacts of round {round}</h3>
+              {artifacts.data?.artifacts.length === 0 && <p className="meta">No artifacts changed.</p>}
+              {artifacts.data?.artifacts.map((a) => (
+                <button key={a.id} aria-pressed={selection !== null && "artifact" in selection && selection.artifact === a.id} onClick={() => setChosen({ artifact: a.id })}>
+                  {a.path} <Count comments={comments} path={a.path} />
+                </button>
+              ))}
+              <h3>Code change</h3>
+              {changes.data?.files.length === 0 && <p className="meta">No files changed.</p>}
+              {changes.data?.files.map((f) => (
+                <button key={f.path} aria-pressed={change === f} onClick={() => setChosen({ change: f.path })}>
+                  {f.path} <span className="meta">{f.status}</span> {!isArtifact(f.path) && <Count comments={comments} path={f.path} />}
+                </button>
+              ))}
+            </nav>
+          ),
+        },
+      ]}
+      main={
+        <>
+          {selection && "artifact" in selection && <ArtifactPreview key={selection.artifact} item={item.id} artifact={selection.artifact} comments={current} open={isOpen} />}
+          {change &&
+            (change.patch === null ? (
+              <p className="meta">This file is binary or too large to show.</p>
+            ) : (
+              <LineView key={change.path} lines={linesOfPatch(change.patch)} item={item.id} path={change.path} comments={current} open={isOpen && change.status !== "deleted"} />
+            ))}
+        </>
+      }
+      right={[
+        { id: "ask", label: "Ask the agent", width: 280, waiting: asked.filter((q) => q.state === "open" && q.detail).length, content: <Ask item={item} open={isOpen} /> },
+        {
+          id: "review",
+          label: "Review",
+          width: 340,
+          waiting: questions.filter((q) => !answerTo(q, comments)).length,
+          content: loaded && <Decision item={item} round={round} comments={comments} questions={questions} />,
+        },
+      ]}
+    />
   );
 }
+
+const answerTo = (q: OpenQuestion, comments: Comment[]) => comments.find((c) => c.state === "draft" && !c.path && c.quote === q.question);
 
 function Count({ comments, path }: { comments: Comment[]; path: string }) {
   const n = comments.filter((c) => c.path === path && c.state !== "resolved").length;
@@ -98,12 +125,17 @@ function ArtifactPreview(props: { item: number; artifact: number; comments: Comm
   );
 }
 
-function Decision({ item, round, comments }: { item: ItemDetail; round: number; comments: Comment[] }) {
+function Decision({ item, round, comments, questions }: { item: ItemDetail; round: number; comments: Comment[]; questions: OpenQuestion[] }) {
   const [comment, setComment] = useState("");
   const leave = () => (location.hash = `#/tasks/${item.task_id}`);
   const isOpen = item.state === "awaiting_approval";
   const expansions = useExpansions(item.id, round);
   const [lists, setLists] = useState<Record<string, Entry[]>>({}); // the lists that the user changed
+  // The answers are saved one after the other, and a decision waits for them.
+  const saving = useRef<Promise<unknown>>(Promise.resolve());
+  const answer = useMutation({
+    mutationFn: (a: { question: string; answer: string }) => (saving.current = saving.current.catch(() => {}).then(() => api.saveAnswer(item.id, a.question, a.answer))),
+  });
   const approve = useMutation({
     mutationFn: async () => {
       for (const [step, entries] of Object.entries(lists)) await api.saveExpansion(item.id, step, entries);
@@ -111,13 +143,15 @@ function Decision({ item, round, comments }: { item: ItemDetail; round: number; 
     },
     onSuccess: leave,
   });
-  const request = useMutation({ mutationFn: () => api.requestChanges(item.id, comment), onSuccess: leave });
+  const request = useMutation({ mutationFn: () => saving.current.then(() => api.requestChanges(item.id, comment)), onSuccess: leave });
   const pending = approve.isPending || request.isPending;
-  const error = approve.error ?? request.error;
+  const error = approve.error ?? request.error ?? answer.error;
   const drafts = comments.filter((c) => c.state === "draft");
+  const answers = questions.flatMap((q) => answerTo(q, comments) ?? []);
+  const remarks = drafts.filter((c) => !answers.includes(c));
   const earlier = comments.filter((c) => c.state !== "draft");
   return (
-    <aside className="decision" aria-label="Decision">
+    <div className="decision">
       <div>
         <span className={`badge ${item.state}`}>{stateLabel[item.state]}</span>
         <h2>{item.title}</h2>
@@ -143,7 +177,18 @@ function Decision({ item, round, comments }: { item: ItemDetail; round: number; 
           </div>
         </details>
       )}
-      <Questions item={item} open={isOpen} />
+      {questions.length > 0 && (
+        <section>
+          <h3>
+            Open questions ({answers.length} of {questions.length} answered)
+          </h3>
+          <div className="thread">
+            {questions.map((q) => (
+              <Answer key={q.question} question={q} saved={answerTo(q, comments)?.body ?? ""} onSave={(text) => answer.mutate({ question: q.question, answer: text })} />
+            ))}
+          </div>
+        </section>
+      )}
       {isOpen &&
         expansions.data?.map((x) => (
           <section key={x.step}>
@@ -158,19 +203,19 @@ function Decision({ item, round, comments }: { item: ItemDetail; round: number; 
         <section>
           <h3>Your review</h3>
           <div className="thread">
-            {drafts.map((c) => (
+            {remarks.map((c) => (
               <CommentCard key={c.id} comment={c} showPlace />
             ))}
             <textarea aria-label="General comment" rows={3} placeholder="General comment for the agent" value={comment} onChange={(e) => setComment(e.target.value)} />
             {error && <p className="error">{error.message}</p>}
             <div className="actions">
               <button disabled={pending || (!comment.trim() && drafts.length === 0)} onClick={() => request.mutate()}>
-                Request changes
+                {answers.length > 0 && remarks.length === 0 && !comment.trim() ? "Send answers" : "Request changes"}
               </button>
               <button
                 className="primary"
                 disabled={pending}
-                onClick={() => (drafts.length === 0 || confirm(`Approve and do not send your ${drafts.length} draft comments?`)) && approve.mutate()}
+                onClick={() => (drafts.length === 0 || confirm(`Approve and do not send your ${drafts.length} answers and comments?`)) && approve.mutate()}
               >
                 Approve
               </button>
@@ -178,7 +223,53 @@ function Decision({ item, round, comments }: { item: ItemDetail; round: number; 
           </div>
         </section>
       )}
-    </aside>
+    </div>
+  );
+}
+
+/** A question of the agent: the user selects a suggested answer or writes a different one. */
+function Answer({ question, saved, onSave }: { question: OpenQuestion; saved: string; onSave: (answer: string) => void }) {
+  const options = question.options ?? [];
+  const [own, setOwn] = useState(options.includes(saved) ? "" : saved);
+  const [chosen, setChosen] = useState<string | null>(options.includes(saved) ? saved : null); // null: the own answer
+  const timer = useRef<number>(undefined);
+  const choose = (option: string | null) => {
+    clearTimeout(timer.current);
+    setChosen(option);
+    onSave(option ?? own);
+  };
+  const flush = () => {
+    if (chosen === null && own.trim() !== saved) choose(null);
+  };
+  return (
+    <fieldset className="comment">
+      <legend>{question.question}</legend>
+      {options.map((o, i) => (
+        <label key={o}>
+          <input type="radio" name={question.question} checked={chosen === o} onChange={() => choose(o)} />
+          <span>
+            {o} {i === 0 && options.length > 1 && <span className="meta">Recommended</span>}
+          </span>
+        </label>
+      ))}
+      <div className="own">
+        {options.length > 0 && <input type="radio" name={question.question} aria-label="My own answer" checked={chosen === null && own !== ""} onChange={() => choose(null)} />}
+        <textarea
+          aria-label={`Own answer: ${question.question}`}
+          rows={own ? 3 : 1}
+          placeholder={options.length > 0 ? "Or type your own answer" : "Type your answer"}
+          value={own}
+          onChange={(e) => {
+            const text = e.target.value;
+            setOwn(text);
+            setChosen(null);
+            clearTimeout(timer.current);
+            timer.current = window.setTimeout(() => onSave(text), 400);
+          }}
+          onBlur={flush}
+        />
+      </div>
+    </fieldset>
   );
 }
 
@@ -217,7 +308,7 @@ function EntryList({ entries, onChange }: { entries: Entry[]; onChange: (entries
   );
 }
 
-function Questions({ item, open }: { item: ItemDetail; open: boolean }) {
+function Ask({ item, open }: { item: ItemDetail; open: boolean }) {
   const { data: questions } = useQuestions(item.id);
   const [body, setBody] = useState("");
   const ask = useMutation({ mutationFn: () => api.ask(item.id, body), onSuccess: () => setBody("") });
@@ -226,20 +317,20 @@ function Questions({ item, open }: { item: ItemDetail; open: boolean }) {
     e.preventDefault();
     if (body.trim() && !ask.isPending && !waiting) ask.mutate();
   };
-  if (!open && !questions?.length) return null;
   return (
     <section>
       <h3>Ask the agent</h3>
       <div className="thread">
+        {!open && !questions?.length && <p className="meta">You did not ask a question.</p>}
         {questions?.map((q) => (
           <div key={q.id} className="comment">
             <strong className="summary">{q.body}</strong>
-            {q.state === "answered" && <p className="summary">{q.answer}</p>}
+            {q.state === "answered" && <Page text={q.answer} />}
             {q.state === "open" && !q.detail && <p className="meta">The agent works on the answer…</p>}
             {q.state === "open" && q.detail && <DialogKeys item={item.id} detail={q.detail} />}
             {q.state === "unanswered" && (
               <p className="meta">
-                The agent wrote no answer. <a href={`#/items/${item.id}`}>Look at its terminal.</a>
+                The agent gave no answer. <a href={`#/items/${item.id}`}>Look at its terminal.</a>
               </p>
             )}
           </div>

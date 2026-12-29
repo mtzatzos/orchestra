@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mtzatzos/orchestra/internal/domain"
+	"github.com/mtzatzos/orchestra/internal/mailbox"
 	"github.com/mtzatzos/orchestra/internal/store"
 	"github.com/mtzatzos/orchestra/internal/workflow"
 )
@@ -96,7 +98,7 @@ func TestWorkflowWithHumanGate(t *testing.T) {
 	e.want(build, domain.ItemBlocked)
 	run := e.want(plan, domain.ItemRunning)
 	spec := e.block(plan).spec
-	if argv := strings.Join(spec.Argv, " "); !strings.Contains(argv, "--model opus") || spec.Tab.Title != "Task 1: My task" || len(spec.Tab.Blocks) != 0 {
+	if argv := strings.Join(spec.Argv, " "); !strings.Contains(argv, "--model opus") || spec.Tab.Session != "p" || spec.Tab.Title != "Task 1: My task" || len(spec.Tab.Blocks) != 0 {
 		t.Errorf("spec %+v", spec)
 	}
 	if prompt, _ := os.ReadFile(filepath.Join(run.Worktree, ".orchestra", "prompt.md")); !strings.HasPrefix(string(prompt), "Plan a thing") {
@@ -221,6 +223,7 @@ func TestCancelTask(t *testing.T) {
 }
 
 func TestAsk(t *testing.T) {
+	answerDelay = 200 * time.Millisecond
 	e := newEnv(t)
 	_, ids := e.task(threeSteps)
 	plan := ids[0]
@@ -265,13 +268,29 @@ func TestAsk(t *testing.T) {
 		t.Errorf("run %+v", r)
 	}
 
-	// The agent changes a file and writes no answer.
+	// An agent that saves its replies does not write a file for the answer.
+	reply := mailbox.ReplyFile(e.item(plan).Run.Label)
+	e.file(plan, reply, `{"last_assistant_message":"The reply of an earlier turn"}`)
+	if err := ask(); err != nil {
+		t.Fatal(err)
+	}
+	e.report(plan, domain.SignalTurnStarted, "")
+	e.report(plan, domain.SignalTurnEnded, "")
+	question(domain.QuestionOpen, "")
+	e.file(plan, reply, `{"last_assistant_message":"- One\n- Two\n"}`)
+	e.loop.tick(e.ctx)
+	question(domain.QuestionAnswered, "- One\n- Two")
+
+	// The agent changes a file and gives no answer.
 	if err := ask(); err != nil {
 		t.Fatal(err)
 	}
 	e.report(plan, domain.SignalTurnStarted, "")
 	e.file(plan, "docs/plan.md", "# Other plan\n")
 	e.report(plan, domain.SignalTurnEnded, "")
+	question(domain.QuestionOpen, "") // the answer can be later than the signal
+	time.Sleep(answerDelay)
+	e.loop.tick(e.ctx)
 	question(domain.QuestionUnanswered, "")
 	r := e.want(plan, domain.ItemAwaitingApproval)
 	a, _ := e.store.Artifacts(e.ctx, plan, 2)
@@ -279,4 +298,57 @@ func TestAsk(t *testing.T) {
 		t.Errorf("run %+v artifacts %+v", r, a)
 	}
 	e.must(func() error { return e.loop.Approve(e.ctx, plan) })
+}
+
+func TestDeleteTask(t *testing.T) {
+	e := newEnv(t)
+	task, ids := e.task(conducted)
+	kept := e.add("kept")
+	del := func(discard bool) error {
+		return e.in(func() error { return e.loop.DeleteTask(e.ctx, task, discard) })
+	}
+	e.loop.tick(e.ctx)
+	e.file(ids[0], "a.txt", "work")
+	worktree := e.item(ids[0]).Run.Worktree
+	e.succeed(ids[0])
+	e.loop.tick(e.ctx) // a conductor item refers to the first item
+	e.decide(ids[0], `{"decision":"ask_user","question":"q","reason":"r"}`)
+	if err := del(true); domain.CodeOf(err) != domain.Conflict {
+		t.Errorf("deleted an active task: %v", err)
+	}
+	e.must(func() error { return e.loop.RequestChanges(e.ctx, ids[0], "note") })
+	e.must(func() error { return e.loop.CancelTask(e.ctx, task) })
+	if err := del(false); domain.CodeOf(err) != domain.Uncommitted {
+		t.Errorf("discarded changes: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(worktree, "a.txt")); err != nil {
+		t.Error(err)
+	}
+	branch := e.item(ids[0]).Run.Branch
+	if err := del(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.Task(e.ctx, task); domain.CodeOf(err) != domain.NotFound {
+		t.Errorf("the task still exists: %v", err)
+	}
+	if _, err := os.Stat(worktree); !os.IsNotExist(err) || len(e.rt.blocks) != 1 {
+		t.Errorf("worktree %v, %d blocks", err, len(e.rt.blocks))
+	}
+	e.git(e.repo, "rev-parse", "--verify", branch)
+	e.want(kept, domain.ItemRunning)
+	if err := del(true); domain.CodeOf(err) != domain.NotFound {
+		t.Errorf("deleted two times: %v", err)
+	}
+}
+
+func TestIDsOfDeletedTasksAreNotUsedAgain(t *testing.T) {
+	e := newEnv(t)
+	item := e.add("one")
+	e.must(func() error { return e.loop.Cancel(e.ctx, item) })
+	old := e.item(item).TaskID
+	e.must(func() error { return e.loop.DeleteTask(e.ctx, old, false) })
+	next := e.item(e.add("one"))
+	if next.ID <= item || next.TaskID <= old {
+		t.Errorf("item %d of task %d after item %d of task %d", next.ID, next.TaskID, item, old)
+	}
 }

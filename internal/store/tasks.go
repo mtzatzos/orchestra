@@ -84,8 +84,8 @@ func (s *Store) CreateTask(ctx context.Context, n NewTask) (domain.Task, error) 
 		if err != nil {
 			return err
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO tasks (project_id, title, workflow_json, input_json, state, source, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?)`, task.ProjectID, n.Title, string(snapshot), string(input), domain.TaskRunning, n.Source, stamp(t.now), stamp(t.now))
+		res, err := t.ExecContext(ctx, `INSERT INTO tasks (id, project_id, title, workflow_json, input_json, state, source, created_at, updated_at)
+			VALUES (`+nextTaskID+`,?,?,?,?,?,?,?,?)`, task.ProjectID, n.Title, string(snapshot), string(input), domain.TaskRunning, n.Source, stamp(t.now), stamp(t.now))
 		if err != nil {
 			return err
 		}
@@ -127,8 +127,8 @@ func (t *tx) addItem(n newItem) error {
 		state = domain.ItemBlocked
 	}
 	res, err := t.ExecContext(t.ctx, `INSERT INTO work_items
-		(task_id, step_id, kind, position, project_id, title, prompt, model, gate, criteria, state, priority, permission_mode, source, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		(id, task_id, step_id, kind, position, project_id, title, prompt, model, gate, criteria, state, priority, permission_mode, source, created_at, updated_at)
+		VALUES (`+nextItemID+`,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		n.task.ID, n.step.ID, n.kind, n.position, n.task.ProjectID, n.title, n.prompt, n.step.Model, n.step.Gate, n.step.Criteria,
 		state, n.priority, n.step.PermissionMode, n.source, stamp(t.now), stamp(t.now))
 	if err != nil {

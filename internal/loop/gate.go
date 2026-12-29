@@ -139,14 +139,14 @@ func (l *Loop) tell(ctx context.Context, item domain.Item, message string) (*dom
 		}
 		return nil, l.runtime.Say(ctx, *item.Run.Block, message)
 	}
-	blocks, err := l.store.TaskBlocks(ctx, item.TaskID, domain.KindStep)
+	tab, err := l.tab(ctx, item)
 	if err != nil {
 		return nil, err
 	}
 	block, err := l.runtime.Start(ctx, runtime.StartSpec{Label: fmt.Sprintf("%s-round-%d", item.Run.Label, item.Run.Round+1), Cwd: item.Run.Worktree,
-		Argv: l.worker.Command(worker.LaunchOptions{PermissionMode: item.PermissionMode, Model: item.Run.Model,
+		Argv: l.worker.Command(worker.LaunchOptions{PermissionMode: item.PermissionMode, Model: item.Run.Model, ReplyFile: mailbox.ReplyFile(item.Run.Label),
 			Message: "Read .orchestra/prompt.md. A different agent did that task before you. Then do this: " + message}),
-		Tab: runtime.Tab{Title: item.TaskTitle, Blocks: blocks}})
+		Tab: tab})
 	if err != nil {
 		return nil, err
 	}

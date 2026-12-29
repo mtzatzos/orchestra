@@ -37,13 +37,13 @@ An item in **Needs you** waits for one of these:
 - **A message**: the agent stopped without a result. Send text: `orc reply 3 "Use the second option"`.
 - **A question or a permission**: the agent shows a dialog. Look at it with `orc logs 3`, then press the key of an option: `orc reply 3 --key 1`.
 
-Text in reply to a dialog dismisses the dialog first. Thus text refuses a permission request and never approves it. You can also attach to the agent in the Rex app, in the session `orchestra`.
+Text in reply to a dialog dismisses the dialog first. Thus text refuses a permission request and never approves it. You can also attach to the agent in the Rex app. Each project has a Rex session with its name. `orc` uses the session if it exists (capital letters make no difference), and makes it if not.
 
 ## Results
 
-A finished item shows a summary, a branch `orc/task-<id>-<title>` and the number of commits. `orc` does not push or merge. The worktrees stay in `~/.orchestra/worktrees`, and the Rex blocks stay open, until you use `orc task cleanup <task id>`. The branch always stays.
+A finished item shows a summary, a branch `orc/task-<id>-<title>` and the number of commits. `orc` does not push or merge. The worktrees stay in `~/.orchestra/worktrees`, and the Rex blocks stay open, until you use `orc task cleanup <task id>`. `orc task delete <task id>` does the same and also removes the task from the list. The branch always stays.
 
-You can stop `orc serve` at any time. The agents continue in Rex, and `orc` finds them again at the next start.
+You can stop `orc serve` at any time, with `Ctrl+C` or with `orc stop` from a different terminal. The agents continue in Rex, and `orc` finds them again at the next start.
 
 ## Workflows
 
@@ -80,7 +80,7 @@ orc task show 1
 
 All the steps of a task work in one worktree, one after the other. In Rex, a task has one tab with a pane for each step. See [SPEC-workflows.md](SPEC-workflows.md), section 5, for all the fields and an example with OpenSpec.
 
-When an item is in **Needs approval**, open it in the browser. There you can read the files, see what changed, comment on lines, ask the agent, and change the list of the next work items. The command line has the short form:
+When an item is in **Needs approval**, open it in the browser. There you can read the files, see what changed, comment on lines, answer the open questions of the agent, ask it something, and change the list of the next work items. The buttons above the review show and hide its panes. The command line has the short form:
 
 ```sh
 orc artifacts 3
@@ -114,7 +114,7 @@ max_file_size = "1MB"                # larger files have no preview
 
 [rex]
 bin             = "rex"
-session         = "orchestra"
+session         = ""                 # empty: a session for each project, with its name
 command_timeout = "10s"
 
 [worker.claude_code]

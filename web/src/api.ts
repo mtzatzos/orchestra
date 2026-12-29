@@ -34,7 +34,7 @@ export interface Run {
   branch: string;
   needs_input_kind?: InputKind;
   needs_input_detail?: string;
-  result: { status: string; summary: string } | null;
+  result: { status: string; summary: string; questions?: OpenQuestion[] } | null;
   commits: number | null;
   error?: string;
   started_at: string;
@@ -130,6 +130,12 @@ export interface Comment {
   progress?: "addressed" | "unchanged" | "outdated";
 }
 
+/** A question of the agent to the reviewer. The first option is the recommended one. */
+export interface OpenQuestion {
+  question: string;
+  options: string[] | null;
+}
+
 export interface NewComment {
   path: string;
   line_start: number;
@@ -185,6 +191,16 @@ export interface Status {
   default_permission_mode: string;
 }
 
+/** An error that the server explains. The code tells its kind. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+  ) {
+    super(message);
+  }
+}
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(`/api${path}`, {
     method,
@@ -192,7 +208,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(data?.error?.message ?? `${res.status} ${res.statusText}`);
+  if (!res.ok) throw new ApiError(data?.error?.message ?? `${res.status} ${res.statusText}`, data?.error?.code ?? "");
   return data as T;
 }
 
@@ -220,6 +236,8 @@ export const api = {
   approve: (id: number) => call("POST", `/items/${id}/approve`),
   requestChanges: (id: number, comment: string) => call("POST", `/items/${id}/request-changes`, { comment }),
   addComment: (id: number, comment: NewComment) => call<Comment>("POST", `/items/${id}/comments`, comment),
+  /** Replaces an earlier answer to the question. An empty answer removes it. */
+  saveAnswer: (id: number, question: string, answer: string) => call("PUT", `/items/${id}/answer`, { question, answer }),
   editComment: (id: number, body: string) => call<Comment>("PATCH", `/comments/${id}`, { body }),
   resolveComment: (id: number) => call<Comment>("PATCH", `/comments/${id}`, { state: "resolved" }),
   deleteComment: (id: number) => call("DELETE", `/comments/${id}`),
@@ -227,6 +245,7 @@ export const api = {
   ask: (id: number, body: string) => call<Question>("POST", `/items/${id}/questions`, { body }),
   addTask: (task: NewTask) => call<Task>("POST", "/tasks", { ...task, source: "ui" }),
   taskAction: (id: number, action: "cancel" | "retry" | "cleanup") => call("POST", `/tasks/${id}/${action}`),
+  deleteTask: (id: number, discard: boolean) => call("DELETE", `/tasks/${id}?discard=${discard}`),
   addProject: (p: { name: string; repo_path: string; base_branch: string }) => call<Project>("POST", "/projects", p),
   removeProject: (id: number) => call("DELETE", `/projects/${id}`),
 };
@@ -340,6 +359,10 @@ export function useLiveUpdates(): boolean {
     on<Item>("item.updated", (item) => upsertItem(client, item));
     on<Task>("task.created", (task) => upsertTask(client, task));
     on<Task>("task.updated", (task) => upsertTask(client, task));
+    on<{ id: number }>("task.deleted", ({ id }) => {
+      client.setQueryData<Task[]>(keys.tasks, (list) => list?.filter((t) => t.id !== id));
+      client.setQueryData<Item[]>(keys.items, (list) => list?.filter((i) => i.task_id !== id));
+    });
     on<Comment>("comment.updated", (c) => void client.invalidateQueries({ queryKey: [...keys.round(c.work_item_id), "comments"] }));
     on<Question>("question.updated", (q) => {
       void client.invalidateQueries({ queryKey: [...keys.round(q.work_item_id), "questions"] });

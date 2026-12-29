@@ -210,6 +210,16 @@ type Event struct {
 type Result struct {
 	Status  string `json:"status"`
 	Summary string `json:"summary"`
+	// Questions are for the reviewer of the round. They do not stop the agent.
+	Questions []OpenQuestion `json:"questions,omitempty"`
+}
+
+// OpenQuestion is a question of an agent to the reviewer of its round.
+type OpenQuestion struct {
+	Question string `json:"question"`
+	// Options are suggested answers, the recommended one first. A different
+	// answer is always permitted.
+	Options []string `json:"options"`
 }
 
 // SignalKind is a normalized notification about a run.
@@ -277,6 +287,8 @@ const (
 	NotFound Code = "not_found"
 	Conflict Code = "conflict"
 	Invalid  Code = "invalid"
+	// Uncommitted is a conflict: the action would discard changes that are not committed.
+	Uncommitted Code = "uncommitted"
 )
 
 // Error is an error that a user can correct.
